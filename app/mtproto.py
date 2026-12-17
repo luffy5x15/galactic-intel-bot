@@ -4,6 +4,7 @@ import io
 import struct
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any
 
 # Python 3.14 raises RuntimeError on import-time asyncio.get_event_loop() inside pyrogram.sync
@@ -135,12 +136,19 @@ class MtprotoBridge:
         self._live_seen: dict[int, tuple[str, str]] = {}
         self._on_peer_obs: Any = None
         self._on_batch_obs: Any = None
+        self._on_save_left_cache: Any = None
+        self._on_load_left_cache: Any = None
+        self._left_cache_loaded: bool = False
         self._raw_handler_attached: bool = False
         self._obs_sem = asyncio.Semaphore(2)
 
     def set_observation_callbacks(self, on_peer_obs: Any = None, on_batch_obs: Any = None) -> None:
         self._on_peer_obs = on_peer_obs
         self._on_batch_obs = on_batch_obs
+
+    def set_left_cache_callbacks(self, on_save: Any = None, on_load: Any = None) -> None:
+        self._on_save_left_cache = on_save
+        self._on_load_left_cache = on_load
 
     def invalidate_peer(self, target: str | int) -> None:
         norm = str(target).strip().lstrip("@").lower()
@@ -261,10 +269,11 @@ class MtprotoBridge:
             if not client:
                 return 0
             count = 0
-            observed_peers: list[tuple[int, str, str, str]] = []
+            observed_peers: list[tuple[int, str, str, str, bool]] = []
             try:
                 async def _load_dlgs():
                     n = 0
+                    peers_d: list[tuple[int, str, str, str, bool]] = []
                     async for d in client.get_dialogs(limit=limit):
                         n += 1
                         c = getattr(d, "chat", None)
@@ -276,29 +285,34 @@ class MtprotoBridge:
                             else:
                                 name = (getattr(c, "title", "") or "").strip()
                                 etype = ctype if ctype in ("channel", "supergroup", "forum", "group", "bot") else "group"
-                            un = (getattr(c, "username", "") or "").lstrip("@")
+                            uns = [x.username for x in (getattr(c, "usernames", None) or []) if getattr(x, "username", None) and getattr(x, "active", True)]
+                            un = (getattr(c, "username", None) or (uns[0] if uns else "") or "").lstrip("@")
                             if name or un:
-                                self._live_seen[int(c.id)] = (name, un)
-                                observed_peers.append((int(c.id), etype, name, un))
-                    return n
+                                peers_d.append((int(c.id), etype, name, un, False))
+                    return n, peers_d
 
                 async def _load_contacts():
                     cs = await client.get_contacts()
+                    peers_c: list[tuple[int, str, str, str, bool]] = []
                     for u in cs or []:
                         if getattr(u, "id", None):
                             name = " ".join(p for p in [getattr(u, "first_name", "") or "", getattr(u, "last_name", "") or ""] if p).strip()
-                            un = (getattr(u, "username", "") or "").lstrip("@")
+                            uns = [x.username for x in (getattr(u, "usernames", None) or []) if getattr(x, "username", None) and getattr(x, "active", True)]
+                            un = (getattr(u, "username", None) or (uns[0] if uns else "") or "").lstrip("@")
                             etype = "bot" if getattr(u, "is_bot", False) else "user"
                             if name or un:
                                 self._live_seen[int(u.id)] = (name, un)
-                                observed_peers.append((int(u.id), etype, name, un))
-                    return len(cs or [])
+                                peers_c.append((int(u.id), etype, name, un, True))
+                    return len(cs or []), peers_c
 
-                d_cnt, c_cnt = await asyncio.gather(_load_dlgs(), _load_contacts(), return_exceptions=True)
-                if isinstance(d_cnt, int):
-                    count += d_cnt
-                if isinstance(c_cnt, int):
-                    count += c_cnt
+                d_res, c_res = await asyncio.gather(_load_dlgs(), _load_contacts(), return_exceptions=True)
+                d_cnt = d_res[0] if isinstance(d_res, tuple) else 0
+                c_cnt = c_res[0] if isinstance(c_res, tuple) else 0
+                if isinstance(d_res, tuple):
+                    observed_peers.extend(d_res[1])
+                if isinstance(c_res, tuple):
+                    observed_peers.extend(c_res[1])
+                count += d_cnt + c_cnt
                 self._last_warm_ts = time.time()
                 print(f"[MTProto] Warmed peer cache ({d_cnt} dialogs, {c_cnt} contacts)")
                 if observed_peers and self._on_batch_obs:
@@ -1148,6 +1162,57 @@ class MtprotoBridge:
             out.append(entry)
         return out
 
+    @staticmethod
+    def _serialize_takeout_stub(c: Any) -> dict[str, Any] | None:
+        cid = int(getattr(c, "id", 0) or 0)
+        if not cid:
+            return None
+        uns = _extract_usernames(c)
+        return {
+            "id": cid,
+            "access_hash": getattr(c, "access_hash", None),
+            "title": getattr(c, "title", "") or "",
+            "username": uns[0] if uns else None,
+            "date": getattr(c, "date", None),
+            "broadcast": bool(getattr(c, "broadcast", False)),
+            "megagroup": bool(getattr(c, "megagroup", False)),
+            "forum": bool(getattr(c, "forum", False)),
+            "creator": bool(getattr(c, "creator", False)),
+            "has_admin": bool(getattr(c, "admin_rights", None)),
+        }
+
+    @staticmethod
+    def _deserialize_takeout_stub(d: dict[str, Any]) -> Any:
+        return SimpleNamespace(
+            id=int(d["id"]),
+            access_hash=d.get("access_hash"),
+            title=d.get("title", ""),
+            username=d.get("username"),
+            date=d.get("date"),
+            broadcast=bool(d.get("broadcast", False)),
+            megagroup=bool(d.get("megagroup", False)),
+            forum=bool(d.get("forum", False)),
+            creator=bool(d.get("creator", False)),
+            admin_rights=(SimpleNamespace(can_manage_chat=True) if d.get("has_admin") else None),
+            left=True,
+        )
+
+    async def _persist_takeout_cache(self) -> None:
+        if not self._on_save_left_cache:
+            return
+        rows = []
+        for c in self._takeout_left_raw:
+            rid = int(getattr(c, "id", 0) or 0)
+            if rid in self._dead_chat_ids:
+                continue
+            stub = self._serialize_takeout_stub(c)
+            if stub:
+                rows.append(stub)
+        try:
+            await self._on_save_left_cache(rows)
+        except Exception:
+            pass
+
     async def scan_ownership(self, force: bool = False) -> dict[str, Any]:
         """Deep audit of Public Owned, Private Owned, Inactive Owned, Left Owned, and Admined Chats."""
         now = time.time()
@@ -1157,6 +1222,15 @@ class MtprotoBridge:
         client = await self._ensure_client()
         if not client:
             return {"ok": False, "error": "MTProto bridge is disabled."}
+
+        if not self._left_cache_loaded and not self._takeout_left_raw and self._on_load_left_cache:
+            self._left_cache_loaded = True
+            try:
+                saved_rows = await self._on_load_left_cache()
+                if saved_rows:
+                    self._takeout_left_raw = [self._deserialize_takeout_stub(r) for r in saved_rows if r.get("id")]
+            except Exception:
+                pass
 
         t0 = time.perf_counter()
 
@@ -1375,7 +1449,9 @@ class MtprotoBridge:
                 pass
 
         self._takeout_left_raw = collected
+        self._left_cache_loaded = True
         self._own_cache = None
+        await self._persist_takeout_cache()
         return await self.scan_ownership(force=True)
 
     async def rejoin_channel(self, chat_id: int) -> dict[str, Any]:
@@ -1395,6 +1471,7 @@ class MtprotoBridge:
             self._takeout_left_raw = [c for c in self._takeout_left_raw if int(getattr(c, "id", 0) or 0) != raw_id]
             self._verified_chats_cache.pop(raw_id, None)
             self._own_cache = None
+            await self._persist_takeout_cache()
             return {"ok": True, "chat_id": chat_id}
         except Exception as e:
             err = str(e)
@@ -1405,4 +1482,5 @@ class MtprotoBridge:
                 self._takeout_left_raw = [c for c in self._takeout_left_raw if int(getattr(c, "id", 0) or 0) != raw_id]
                 self._verified_chats_cache.pop(raw_id, None)
                 self._own_cache = None
+                await self._persist_takeout_cache()
             return {"ok": False, "dead": dead, "error": err}

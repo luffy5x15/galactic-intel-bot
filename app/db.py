@@ -603,19 +603,24 @@ class Database:
         self._passive_mem[entity_id] = (name_clean, uname, now)
         return changes
 
-    async def sync_passive_batch(self, peers: list[tuple[int, str, str, str]]) -> list[tuple[int, list[dict[str, Any]]]]:
+    async def sync_passive_batch(self, peers: list[tuple[Any, ...]]) -> list[tuple[int, list[dict[str, Any]]]]:
         """Single-query startup/warmup baseline sync + offline change detector across 200+ dialogs & contacts."""
         now = time.time()
-        deduped: dict[int, tuple[int, str, str, str]] = {}
-        for eid, etype, fname, un in peers:
+        deduped: dict[int, tuple[int, str, str, str, bool]] = {}
+        for item in peers:
+            eid, etype, fname, un = item[0], item[1], item[2], item[3]
+            full_un = bool(item[4]) if len(item) > 4 else True
             if not eid:
                 continue
             un_c = (un or "").lstrip("@")
             nm_c = (fname or "").strip() or f"User {eid}"
             mem = self._passive_mem.get(eid)
-            if mem and mem[0] == nm_c and mem[1] == un_c:
+            prev_full = deduped.get(eid)
+            if prev_full and prev_full[4] and not full_un:
                 continue
-            deduped[eid] = (eid, etype, nm_c, un_c)
+            if mem and mem[0] == nm_c and (mem[1] == un_c or (not full_un and not un_c and mem[1])):
+                continue
+            deduped[eid] = (eid, etype, nm_c, un_c, full_un)
         if not deduped:
             return []
 
@@ -637,7 +642,7 @@ class Database:
                 by_eid[int(r["entity_id"])] = r
 
         detected_all: list[tuple[int, list[dict[str, Any]]]] = []
-        for eid, (_, etype, nm_c, un_c) in deduped.items():
+        for eid, (_, etype, nm_c, un_c, full_un) in deduped.items():
             prev = by_eid.get(eid)
             ekey = f"{etype}:{eid}"
             if not prev:
@@ -674,8 +679,10 @@ class Database:
                 pdata = {}
             old_nm = (pdata.get("full_name") or pdata.get("title") or prev.get("title") or "").strip()
             old_un = (pdata.get("username") or prev.get("username") or "").lstrip("@")
+            # Never clear an existing collectible/chat username when dialog source omitted user.usernames
+            effective_un = old_un if (not full_un and not un_c and old_un) else un_c
             changes: list[dict[str, Any]] = []
-            for fname_k, ov, nv in [("Name", old_nm, nm_c), ("Username", old_un, un_c)]:
+            for fname_k, ov, nv in [("Name", old_nm, nm_c), ("Username", old_un, effective_un)]:
                 if nv != ov and (ov or nv):
                     changes.append({"field": fname_k, "old": ov, "new": nv, "at": now})
                     await self._exec(
@@ -687,16 +694,16 @@ class Database:
                 self._hist_mem.pop(prev["entity_key"], None)
                 pdata["full_name"] = nm_c
                 pdata["title"] = nm_c
-                pdata["username"] = un_c or None
-                if un_c and un_c not in (pdata.get("all_usernames") or []):
-                    pdata["all_usernames"] = [un_c] + [u for u in (pdata.get("all_usernames") or []) if u != un_c]
+                pdata["username"] = effective_un or None
+                if effective_un and effective_un not in (pdata.get("all_usernames") or []):
+                    pdata["all_usernames"] = [effective_un] + [u for u in (pdata.get("all_usernames") or []) if u != effective_un]
                 pdata.setdefault("first_seen_ts", prev.get("updated_at") or now)
                 await self._exec(
                     "UPDATE entity_snapshots SET title = ?, username = ?, snapshot_json = ?, updated_at = ? WHERE entity_key = ?",
-                    nm_c, un_c, json.dumps(pdata, ensure_ascii=False), now, prev["entity_key"],
+                    nm_c, effective_un, json.dumps(pdata, ensure_ascii=False), now, prev["entity_key"],
                 )
                 detected_all.append((eid, changes))
-            self._passive_mem[eid] = (nm_c, un_c, now)
+            self._passive_mem[eid] = (nm_c, effective_un, now)
         return detected_all
 
     async def resolve_entity_id_by_old_username(self, username: str) -> int | None:

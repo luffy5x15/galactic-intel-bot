@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+import json
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -64,7 +65,7 @@ async def _on_mtproto_peer_obs(eid: int, etype: str, full_name: str, username: s
         await _notify_watchers_if_changed(eid, changes, full_name)
 
 
-async def _on_mtproto_batch_obs(peers: list[tuple[int, str, str, str]]) -> None:
+async def _on_mtproto_batch_obs(peers: list[tuple[Any, ...]]) -> None:
     try:
         changed_list = await db.sync_passive_batch(peers)
         for eid, changes in changed_list:
@@ -76,11 +77,27 @@ async def _on_mtproto_batch_obs(peers: list[tuple[int, str, str, str]]) -> None:
         print(f"[WarmupDiff] error: {e}")
 
 
+async def _save_left_cache(rows: list[dict[str, Any]]) -> None:
+    await db.set_setting("OWNER_TAKEOUT_LEFT_CACHE", json.dumps(rows, ensure_ascii=False))
+
+
+async def _load_left_cache() -> list[dict[str, Any]]:
+    raw_val = (await db.get_settings()).get("OWNER_TAKEOUT_LEFT_CACHE", "")
+    if not raw_val:
+        return []
+    try:
+        parsed = json.loads(raw_val)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global router
     await db.init()
     mtproto.set_observation_callbacks(on_peer_obs=_on_mtproto_peer_obs, on_batch_obs=_on_mtproto_batch_obs)
+    mtproto.set_left_cache_callbacks(on_save=_save_left_cache, on_load=_load_left_cache)
     bot_username = "GalacticIntel_bot"
     if settings.bot_token:
         me = await bot_api.call("getMe")
@@ -381,10 +398,12 @@ async def intel_watch_toggle(req: WatchReq, user: dict[str, Any] = Depends(requi
 
 @app.get("/api/admin/overview")
 async def admin_overview(_: dict[str, Any] = Depends(require_admin)):
+    all_sets = await db.get_settings()
+    pub_sets = {k: v for k, v in all_sets.items() if k != "OWNER_TAKEOUT_LEFT_CACHE"}
     return {
         "ok": True,
         "stats": await db.get_stats(),
-        "settings": await db.get_settings(),
+        "settings": pub_sets,
         "hidden_contacts": await db.list_hidden_contacts(),
         "mtproto_enabled": mtproto.enabled,
         "db_backend": "postgres" if db.is_pg else "sqlite",
