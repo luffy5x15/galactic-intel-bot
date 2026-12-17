@@ -229,6 +229,42 @@ def run_tests():
             hist_html = [p for m, p in captured_calls if m == "sendRichMessage"][-1]["rich_message"]["html"]
             assert "SangMata+ History" in hist_html and "Emperor Shanks" in hist_html and "redhair_new" in hist_html
 
+            # Interactive callback buttons: History+ (hist:), Watch (wtch:), Risk (risk:), Refresh (ref:)
+            before_cnt = len(captured_calls)
+            post_upd({
+                "update_id": 2023,
+                "callback_query": {
+                    "id": "cb_hist_btn",
+                    "from": {"id": 5137934602, "first_name": "Luffy"},
+                    "message": {"message_id": 122, "chat": {"id": 5137934602, "type": "private"}},
+                    "data": "hist:user:999888777",
+                },
+            })
+            hist_cb_msgs = [p for m, p in captured_calls[before_cnt:] if m == "sendRichMessage"]
+            assert hist_cb_msgs and "SangMata+ History" in hist_cb_msgs[-1]["rich_message"]["html"]
+
+            post_upd({
+                "update_id": 2024,
+                "callback_query": {
+                    "id": "cb_risk_btn",
+                    "from": {"id": 5137934602, "first_name": "Luffy"},
+                    "message": {"message_id": 122, "chat": {"id": 5137934602, "type": "private"}},
+                    "data": "risk:user:999888777",
+                },
+            })
+            assert "Galactic Risk Radar" in [p for m, p in captured_calls if m == "sendRichMessage"][-1]["rich_message"]["html"]
+
+            post_upd({
+                "update_id": 2025,
+                "callback_query": {
+                    "id": "cb_wtch_btn",
+                    "from": {"id": 5137934602, "first_name": "Luffy"},
+                    "message": {"message_id": 122, "chat": {"id": 5137934602, "type": "private"}},
+                    "data": "wtch:user:999888777",
+                },
+            })
+            assert "Live SangMata+ Watch" in [p for m, p in captured_calls if m == "sendMessage"][-1]["text"]
+
             # Old username lookup resolution via entity_history -> /api/intel/lookup resolves old @redhair_old to 999888777!
             old_lk = client.post("/api/intel/lookup", json={"target": "@redhair_old"}, headers=user_hdr)
             assert old_lk.status_code == 200 and old_lk.json()["ok"] is True

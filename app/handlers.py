@@ -1023,12 +1023,20 @@ class BotRouter:
         chat_id = chat.get("id")
         uid = (cb.get("from") or {}).get("id")
         is_group = chat.get("type", "private") != "private"
+        ephem_cb: dict[str, Any] | None = None
+        if is_group and uid:
+            bot_settings = await self.db.get_settings()
+            if bot_settings.get("EPHEMERAL_GROUP_REPLIES", "true") == "true":
+                ephem_cb = {"receiver_user_id": uid}
 
         parts = data.split(":", 2)
         action = parts[0]
 
         async def _ack(txt: str = ""):
-            await self.bot_api.call("answerCallbackQuery", {"callback_query_id": cb_id, **({"text": txt} if txt else {})})
+            try:
+                await self.bot_api.call("answerCallbackQuery", {"callback_query_id": cb_id, **({"text": txt} if txt else {})})
+            except Exception:
+                pass
 
         if action == "self_intel" and uid:
             await _ack("⏳ Scanning...")
@@ -1186,7 +1194,7 @@ class BotRouter:
             )
             if action in ("histref", "histdeep"):
                 ed = await self.bot_api.edit_rich_message(chat_id, msg.get("message_id"), rich, reply_markup=mk)
-                if not ed.get("ok"):
+                if not ed.get("ok") and "not modified" not in str(ed.get("description") or "").lower():
                     await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, ephemeral_params=ephem_cb)
             else:
                 await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, ephemeral_params=ephem_cb)
