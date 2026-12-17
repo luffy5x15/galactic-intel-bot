@@ -126,6 +126,29 @@ async def lifespan(app: FastAPI):
                     "web_app": {"url": settings.public_url},
                 }
             })
+            await bot_api.call("setMyCommands", {
+                "commands": [
+                    {"command": "start", "description": "Open Command Deck & Peer Picker"},
+                    {"command": "info", "description": "Full Dossier (ID, DC, Age, Gifts, Bio)"},
+                    {"command": "history", "description": "SangMata+ Name, Username & PFP History"},
+                    {"command": "allhistory", "description": "Deep History + Common Groups + Archive"},
+                    {"command": "check_name", "description": "Past Names & Impostor Check"},
+                    {"command": "check_username", "description": "Past Handles & Reuse Collision Check"},
+                    {"command": "batch", "description": "Bulk ID Lookup (up to 10 targets, Free)"},
+                    {"command": "id", "description": "Extract Chat, User, Reply & Forward IDs"},
+                    {"command": "compare", "description": "Side-by-Side Entity Comparison"},
+                    {"command": "risk", "description": "Trust & Risk Score (0-100)"},
+                    {"command": "pfp", "description": "Download HD Multi-PFP Album"},
+                    {"command": "vcard", "description": "Export Downloadable .vcf Contact"},
+                    {"command": "track", "description": "Watch Live Changes With DM Alerts"},
+                    {"command": "watchlist", "description": "Manage Watched Peers"},
+                    {"command": "whatiown", "description": "Owned, Inactive & Left Channel Vault"},
+                    {"command": "leftowned", "description": "Left Owned Channels With Rejoin Buttons"},
+                    {"command": "sg_on", "description": "Enable Group Change Alerts (Admins)"},
+                    {"command": "ping", "description": "Live Speed & Latency Telemetry"},
+                    {"command": "help", "description": "Full Command Guide"},
+                ]
+            })
     router = BotRouter(settings, bot_api, mtproto, intel_service, db, bot_username=bot_username)
     # Warm MTProto dialogs + contacts in background so numeric IDs resolve instantly without slowing boot
     warm_task = asyncio.create_task(mtproto.warmup(limit=200)) if mtproto.enabled else None

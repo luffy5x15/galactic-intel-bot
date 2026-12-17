@@ -126,6 +126,7 @@ class MtprotoBridge:
         self._pfp_meta_cache: dict[str, tuple[float, list[tuple[str, str, bool, int | None]]]] = {}
         self._pfp_blob_cache: dict[tuple[str, int], tuple[float, tuple[bytes, str]]] = {}
         self._archive_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+        self._common_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
         self._own_cache: tuple[float, dict[str, Any]] | None = None
         self._channel_hashes: dict[int, int] = {}
         self._takeout_left_raw: list[Any] = []
@@ -774,6 +775,14 @@ class MtprotoBridge:
         self_chat_names = {"@galacticintel_bot", "galactic intel bot"}
         cur_uns = {u.lstrip("@").lower() for u in (known_usernames or []) if u}
 
+        def _parse_bracket_ts(raw_dt: str, fallback: int) -> int:
+            for fmt in ("%d/%m/%y %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%d/%m/%y %H:%M", "%d/%m/%Y %H:%M", "%Y-%m-%d %H:%M:%S", "%d/%m/%y", "%d/%m/%Y", "%Y-%m-%d"):
+                try:
+                    return int(datetime.strptime(raw_dt.strip(), fmt).replace(tzinfo=timezone.utc).timestamp())
+                except Exception:
+                    continue
+            return fallback
+
         def _parse_msg_text(txt: str, mdate: int, src_name: str) -> None:
             if not txt:
                 return
@@ -785,10 +794,35 @@ class MtprotoBridge:
             # Strip Bio / Description section so linked channels in Bio aren't treated as user's own @username
             head_txt = re.split(r"\n\s*(?:Bio|Description|About)\s*[:\-]", txt, maxsplit=1, flags=re.IGNORECASE)[0]
 
+            # Section-aware SangMata parser: separates Names vs Usernames & extracts real dates inside [...]
+            sec = ""
+            for raw_ln in head_txt.splitlines():
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                low_ln = ln.lower().rstrip(":-")
+                if low_ln in ("names", "name history", "previous names", "past names") or low_ln.startswith("names history"):
+                    sec = "Past Name"
+                    continue
+                if low_ln in ("usernames", "username history", "previous usernames", "past usernames", "handles") or low_ln.startswith("usernames history"):
+                    sec = "Past @Handle"
+                    continue
+                bm = re.match(r"^(?:\d{1,3}\.\s*|•\s*)?\[([^\]]{4,25})\]\s*(.+)$", ln)
+                if bm:
+                    dt_str, val_raw = bm.group(1), bm.group(2).strip(" •|:-")
+                    vl = val_raw.lstrip("@").lower()
+                    if vl and vl not in bot_handles and vl != src_handle and vl not in ("(empty)", "empty", "none", "(none)", "unknown", "(no username)", "-"):
+                        ftype = sec or ("Past @Handle" if val_raw.startswith("@") else "Past Name")
+                        if not (ftype == "Past @Handle" and vl in cur_uns):
+                            sig = (ftype, vl)
+                            if sig not in seen_sigs:
+                                seen_sigs.add(sig)
+                                out_v = f"@{val_raw.lstrip('@')}" if ftype == "Past @Handle" else val_raw
+                                results.append({"field": ftype, "value": out_v, "date": _parse_bracket_ts(dt_str, mdate), "chat": src_name})
+
             for pat, ftype in [
                 (r"(?:Name|Title|First Name|Full Name)\s*[:\-]\s*([^\n|]{2,64})", "Archive Name"),
                 (r"(?:Username|Handle|User)\s*[:\-]\s*@([A-Za-z0-9_]{3,32})", "Archive @Handle"),
-                (r"(?:\[\d{2}[/\-]\d{2}[/\-]\d{2,4}[^\]]*\])\s*([^\n]{2,54})", "Archive Record"),
             ]:
                 for match in re.findall(pat, head_txt, flags=re.IGNORECASE):
                     val = match.strip(" •|:-")
@@ -894,6 +928,37 @@ class MtprotoBridge:
 
         self._archive_cache[eid_int] = (time.time(), results[:15])
         return results[:15]
+
+    async def get_common_chats(self, target: int | str, limit: int = 25) -> list[dict[str, Any]]:
+        """Fetch shared groups with a target user (zero quota, like SangMata allhistory context)."""
+        client = await self._ensure_client()
+        if not client:
+            return []
+        try:
+            arg: int | str = int(target) if isinstance(target, str) and target.strip().lstrip("-").isdigit() else target
+            peer = await client.resolve_peer(arg)
+            if not isinstance(peer, raw.types.InputPeerUser):
+                return []
+            uid = int(peer.user_id)
+            hit = self._common_cache.get(uid)
+            if hit and (time.time() - hit[0]) < 120.0:
+                return hit[1]
+            res = await client.invoke(raw.functions.messages.GetCommonChats(user_id=peer, max_id=0, limit=limit))
+            out: list[dict[str, Any]] = []
+            for ch in getattr(res, "chats", []) or []:
+                is_ch = bool(getattr(ch, "broadcast", False) or getattr(ch, "megagroup", False) or getattr(ch, "access_hash", None))
+                cid = int(f"-100{ch.id}") if is_ch else -abs(int(ch.id))
+                uns = _extract_usernames(ch)
+                out.append({
+                    "chat_id": cid,
+                    "title": getattr(ch, "title", "") or f"Chat {cid}",
+                    "username": uns[0] if uns else None,
+                    "members_count": int(getattr(ch, "participants_count", 0) or 0),
+                })
+            self._common_cache[uid] = (time.time(), out)
+            return out
+        except Exception:
+            return []
 
     async def get_pfp_at(self, target: int | str, index: int = 0, fast_preview: bool = True) -> tuple[bytes, str, int, int] | None:
         """Fetch and cache a single PFP (photo or video) at zero-based index."""

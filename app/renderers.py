@@ -553,6 +553,9 @@ def render_history_rich_html(
     is_watched: bool = False,
     pfp_timeline: list[dict[str, Any]] | None = None,
     archive_mentions: list[dict[str, Any]] | None = None,
+    common_chats: list[dict[str, Any]] | None = None,
+    collisions: list[dict[str, Any]] | None = None,
+    focus: str = "all",
 ) -> tuple[str, str]:
     name_events = [h for h in history if h.get("field_name") in ("Name", "full_name", "First Name")]
     user_events = [h for h in history if h.get("field_name") in ("Username", "username", "Extra Usernames")]
@@ -602,7 +605,7 @@ def render_history_rich_html(
 
     # 3. Bio, PFP & Status Telemetry Table
     extra_block = ""
-    if other_events:
+    if other_events and focus == "all":
         ex_rows = "".join(
             f'<tr><td><code>{_short_ts(h.get("detected_at"))}</code></td>'
             f'<td><b>{_esc(h["field_name"])}</b></td>'
@@ -613,7 +616,7 @@ def render_history_rich_html(
 
     # 4. Historical Profile Photo Upload Dates (Direct Telegram metadata, zero quota!)
     pfp_block = ""
-    if pfp_timeline:
+    if pfp_timeline and focus == "all":
         p_rows = "".join(
             f'<tr><td><code>#{p["index"]}</code></td><td><code>{_short_ts(p["date"])}</code></td>'
             f'<td>{"🎬 Video PFP" if p.get("is_video") else "🖼️ Profile Photo"} uploaded</td></tr>'
@@ -621,24 +624,48 @@ def render_history_rich_html(
         )
         pfp_block = f"<table bordered striped compact><caption>🖼️ Telegram PFP Upload Timeline ({len(pfp_timeline)} media)</caption><tr><th>#</th><th>Uploaded (UTC)</th><th>Type</th></tr>{p_rows}</table>"
 
-    # 5. Archive Mention Hits (Recovered past names/usernames from external chats & bot archives)
+    # 5. Archive Mention Hits (Recovered Past Names / Handles from Telegram dialogs & bot archives)
+    arch_list = archive_mentions or []
+    if focus == "name":
+        arch_list = [a for a in arch_list if "name" in str(a.get("field", "")).lower()]
+    elif focus == "username":
+        arch_list = [a for a in arch_list if "handle" in str(a.get("field", "")).lower()]
     arch_block = ""
-    if archive_mentions:
+    if arch_list:
         a_rows = "".join(
             f'<tr><td><code>{_esc(a.get("field"))}</code></td><td><b>{_esc(a.get("value"))}</b></td>'
             f'<td>{_esc(a.get("chat") or "Archive")}<br><small>{_short_ts(a.get("date"))}</small></td></tr>'
-            for a in archive_mentions[:8]
+            for a in arch_list[:10]
         )
-        arch_block = f"<table bordered striped compact><caption>📜 Recovered Chat Archive Records ({len(archive_mentions)})</caption><tr><th>Field</th><th>Found Value</th><th>Source Chat</th></tr>{a_rows}</table>"
+        arch_block = f"<table bordered striped compact><caption>📜 Recovered Past &amp; Archive Records ({len(arch_list)})</caption><tr><th>Type</th><th>Recorded Value</th><th>Source &amp; Date</th></tr>{a_rows}</table>"
 
+    # 6. Cross-Account Impostor / Reclaimed Handle Collision Radar
+    col_block = ""
+    if collisions:
+        c_rows = "".join(
+            f'<tr><td>{_esc(c.get("kind"))}</td><td><code>{c.get("other_id")}</code></td><td><code>{_short_ts(c.get("at"))}</code></td></tr>'
+            for c in collisions[:5]
+        )
+        col_block = f"<table bordered striped compact><caption>🚨 Alias &amp; Handle Collision Radar ({len(collisions)})</caption><tr><th>Signal</th><th>Other ID</th><th>Seen</th></tr>{c_rows}</table>"
+
+    # 7. Common Chats (/allhistory SangMata cross-chat context)
+    common_block = ""
+    if common_chats:
+        cm_rows = "".join(
+            f'<tr><td>{_esc(c.get("title"))}</td><td><code>{c.get("chat_id")}</code></td><td>{("@" + _esc(c["username"])) if c.get("username") else "<i>Private</i>"}</td></tr>'
+            for c in common_chats[:10]
+        )
+        common_block = f"<table bordered striped compact><caption>🤝 Common Groups ({len(common_chats)})</caption><tr><th>Group</th><th>Chat ID</th><th>Handle</th></tr>{cm_rows}</table>"
+
+    main_tables = f"{tbl_names}" if focus == "name" else (f"{tbl_un}" if focus == "username" else f"{tbl_names}{tbl_un}")
     tip = (
         ""
-        if (history or archive_mentions)
+        if (history or arch_list)
         else "<p><i>⚡ Zero changes recorded since tracking began. Real-time MTProto stream now auto-captures every future Name, Username, Bio &amp; PFP edit in &lt;1s (0 quota).</i></p>"
     )
     rich = (
         f"<h3>🕰️ Galactic SangMata+ History · {_esc(title)}</h3>"
-        f"{summary_line}{tbl_names}{tbl_un}{extra_block}{pfp_block}{arch_block}{tip}"
+        f"{summary_line}{main_tables}{extra_block}{col_block}{pfp_block}{arch_block}{common_block}{tip}"
         f"<footer>🌌 @{_esc(bot_username)} · Real-Time Zero-Quota Change Tracker</footer>"
     )
 
@@ -647,28 +674,73 @@ def render_history_rich_html(
         f"┌ 👤 <b>{_esc(title)}</b> (<code>{_esc(eid)}</code>)",
         f"├ 👁️ First Seen: <code>{_short_ts(fs_unix)}</code> · Checks: <code>{lookup_count}</code>",
         f"└ 📡 Live Watch: {watch_badge}\n",
-        f"<b>🪪 Name History ({len(name_events)})</b>",
     ]
-    for idx, h in enumerate(name_events[:6], 1):
-        fb_lines.append(f"├ #{idx} [<code>{_short_ts(h.get('detected_at'))}</code>] {_esc(h.get('old_value') or '∅')} ➔ <b>{_esc(h.get('new_value') or '∅')}</b>")
-    fb_lines.append(f"└ Base [<code>{_short_ts(fs_unix)}</code>]: <b>{_esc(earliest_name)}</b>")
-    fb_lines.append(f"\n<b>🔗 Username History ({len(user_events)})</b>")
-    for idx, h in enumerate(user_events[:6], 1):
-        fb_lines.append(f"├ #{idx} [<code>{_short_ts(h.get('detected_at'))}</code>] @{_esc(h.get('old_value') or 'none')} ➔ <b>@{_esc(h.get('new_value') or 'none')}</b>")
-    fb_lines.append(f"└ Base [<code>{_short_ts(fs_unix)}</code>]: {un_base}")
-    if other_events:
+    if focus in ("all", "name"):
+        fb_lines.append(f"<b>🪪 Name History ({len(name_events)})</b>")
+        for idx, h in enumerate(name_events[:6], 1):
+            fb_lines.append(f"├ #{idx} [<code>{_short_ts(h.get('detected_at'))}</code>] {_esc(h.get('old_value') or '∅')} ➔ <b>{_esc(h.get('new_value') or '∅')}</b>")
+        fb_lines.append(f"└ Base [<code>{_short_ts(fs_unix)}</code>]: <b>{_esc(earliest_name)}</b>")
+    if focus in ("all", "username"):
+        fb_lines.append(f"\n<b>🔗 Username History ({len(user_events)})</b>")
+        for idx, h in enumerate(user_events[:6], 1):
+            fb_lines.append(f"├ #{idx} [<code>{_short_ts(h.get('detected_at'))}</code>] @{_esc(h.get('old_value') or 'none')} ➔ <b>@{_esc(h.get('new_value') or 'none')}</b>")
+        fb_lines.append(f"└ Base [<code>{_short_ts(fs_unix)}</code>]: {un_base}")
+    if other_events and focus == "all":
         fb_lines.append(f"\n<b>📝 Other Changes ({len(other_events)})</b>")
         for h in other_events[:5]:
             fb_lines.append(f"• {_esc(h['field_name'])}: {_esc(h.get('old_value') or '∅')} ➔ <b>{_esc(h.get('new_value') or '∅')}</b>")
-    if pfp_timeline:
+    if collisions:
+        fb_lines.append(f"\n<b>🚨 Collisions ({len(collisions)}):</b> " + ", ".join(f"{_esc(c['kind'])} ({c['other_id']})" for c in collisions[:3]))
+    if pfp_timeline and focus == "all":
         fb_lines.append(f"\n<b>🖼️ PFP Upload Timeline ({len(pfp_timeline)})</b>")
         for p in pfp_timeline[:5]:
             fb_lines.append(f"• #{p['index']} — <code>{_short_ts(p['date'])}</code> ({'🎬 Video' if p.get('is_video') else '🖼️ Photo'})")
-    if archive_mentions:
-        fb_lines.append(f"\n<b>📜 Archive Mentions ({len(archive_mentions)})</b>")
-        for a in archive_mentions[:5]:
+    if arch_list:
+        fb_lines.append(f"\n<b>📜 Archive Mentions ({len(arch_list)})</b>")
+        for a in arch_list[:5]:
             fb_lines.append(f"• {_esc(a.get('field'))}: <b>{_esc(a.get('value'))}</b> ({_esc(a.get('chat'))})")
+    if common_chats:
+        fb_lines.append(f"\n<b>🤝 Common Groups ({len(common_chats)}):</b> " + ", ".join(_esc(c["title"]) for c in common_chats[:5]))
     return rich, "\n".join(fb_lines)
+
+
+def render_batch_rich_html(batch_res: dict[str, Any], bot_username: str = "GalacticIntel_bot") -> tuple[str, str, dict[str, Any]]:
+    items = batch_res.get("items") or []
+    ok_ids = [str(x["entity_id"]) for x in items if x.get("ok") and x.get("entity_id") is not None]
+    rows = []
+    fb_lines = [f"🪪 <b>Batch ID &amp; Intel Resolver</b> ({len(ok_ids)}/{len(items)} resolved · ⚡ {batch_res.get('latency_ms', 0)} ms)"]
+    btn_buf: list[dict[str, Any]] = []
+    kb_rows: list[list[dict[str, Any]]] = []
+    for idx, it in enumerate(items, 1):
+        if not it.get("ok"):
+            rows.append(f"<tr><td><code>{idx}</code></td><td><code>{_esc(it.get('query'))}</code></td><td>—</td><td>❌ {_esc(it.get('error'))}</td><td>—</td></tr>")
+            fb_lines.append(f"├ #{idx} <code>{_esc(it.get('query'))}</code> — ❌ {_esc(it.get('error'))}")
+            continue
+        eid = it["entity_id"]
+        un_s = f"@{_esc(it['username'])}" if it.get("username") else "<i>Private</i>"
+        dc_s = f"DC {it['dc_id']}" if it.get("dc_id") else "—"
+        rk = it.get("risk") or {}
+        rows.append(
+            f"<tr><td><code>{idx}</code></td><td><b>{_esc(it['full_name'])}</b><br>{un_s}</td>"
+            f"<td><code>{eid}</code></td><td>{_esc(it['entity_type'])} · {dc_s}</td><td>{_esc(rk.get('emoji', '✅'))} {rk.get('score', 60)}</td></tr>"
+        )
+        fb_lines.append(f"├ #{idx} <b>{_esc(it['full_name'])}</b> ({un_s}) ➔ <code>{eid}</code> [{dc_s}]")
+        btn_buf.append({"text": f"🔍 #{idx} · {str(it['full_name'])[:16]}", "callback_data": f"batlook:{eid}"[:64]})
+        if len(btn_buf) == 2:
+            kb_rows.append(btn_buf)
+            btn_buf = []
+    if btn_buf:
+        kb_rows.append(btn_buf)
+    if ok_ids:
+        kb_rows.insert(0, [{"text": f"📋 Copy All IDs ({len(ok_ids)})", "copy_text": {"text": "\n".join(ok_ids)}, "style": "success"}])
+
+    rich = (
+        f"<h3>🪪 Galactic Batch ID &amp; Intel Resolver</h3>"
+        f"<p>⚡ Resolved <code>{len(ok_ids)}/{len(items)}</code> targets in <code>{batch_res.get('latency_ms', 0)} ms</code> (Free Unlimited Mode)</p>"
+        f"<table bordered striped compact><tr><th>#</th><th>Entity</th><th>Permanent ID</th><th>Type / DC</th><th>Trust</th></tr>{''.join(rows)}</table>"
+        f"<footer>🌌 @{_esc(bot_username)} · Batch ID &amp; OSINT Engine</footer>"
+    )
+    return rich, "\n".join(fb_lines), {"inline_keyboard": kb_rows}
 
 
 def render_risk_rich_html(intel: dict[str, Any], bot_username: str = "GalacticIntel_bot") -> tuple[str, str]:

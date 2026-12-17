@@ -254,6 +254,76 @@ def run_tests():
             })
             assert "Galactic Risk Radar" in [p for m, p in captured_calls if m == "sendRichMessage"][-1]["rich_message"]["html"]
 
+            # Focused SangMata commands (/check_name, /check_username, /allhistory) + Batch multi-target + Group /sg_on auto-alert
+            post_upd({
+                "update_id": 2026,
+                "message": {
+                    "message_id": 125,
+                    "chat": {"id": 5137934602, "type": "private"},
+                    "from": {"id": 5137934602, "first_name": "Luffy"},
+                    "text": "/check_name 999888777",
+                },
+            })
+            cname_html = [p for m, p in captured_calls if m == "sendRichMessage"][-1]["rich_message"]["html"]
+            assert "Name History" in cname_html and "Username History" not in cname_html
+
+            # Cross-account handle collision test: another user (888777666) taking @redhair_new!
+            post_upd({
+                "update_id": 2027,
+                "message": {
+                    "message_id": 126,
+                    "chat": {"id": -100555666, "type": "supergroup", "title": "Grand Line"},
+                    "from": {"id": 888777666, "first_name": "Clone", "username": "redhair_new", "is_bot": False},
+                    "text": "hi",
+                },
+            })
+            post_upd({
+                "update_id": 2028,
+                "message": {
+                    "message_id": 127,
+                    "chat": {"id": 5137934602, "type": "private"},
+                    "from": {"id": 5137934602, "first_name": "Luffy"},
+                    "text": "/check_username 999888777",
+                },
+            })
+            cun_html = [p for m, p in captured_calls if m == "sendRichMessage"][-1]["rich_message"]["html"]
+            assert "Collision Radar" in cun_html and "888777666" in cun_html
+
+            # Free Batch ID Resolver (@username_to_id_bot Pro feature) via 2+ target message in DM
+            post_upd({
+                "update_id": 2029,
+                "message": {
+                    "message_id": 128,
+                    "chat": {"id": 5137934602, "type": "private"},
+                    "from": {"id": 5137934602, "first_name": "Luffy"},
+                    "text": "999888777 888777666",
+                },
+            })
+            batch_msg = [p for m, p in captured_calls if m == "sendRichMessage"][-1]
+            assert "Batch ID &amp; Intel Resolver" in batch_msg["rich_message"]["html"]
+            assert "batlook:999888777" in json.dumps(batch_msg["reply_markup"])
+
+            # /sg_on Group Auto-Alert test
+            post_upd({
+                "update_id": 2030,
+                "message": {
+                    "message_id": 129,
+                    "chat": {"id": -100555666, "type": "supergroup", "title": "Grand Line"},
+                    "from": {"id": 5137934602, "first_name": "Luffy"},
+                    "text": "/sg_on",
+                },
+            })
+            post_upd({
+                "update_id": 2031,
+                "message": {
+                    "message_id": 130,
+                    "chat": {"id": -100555666, "type": "supergroup", "title": "Grand Line"},
+                    "from": {"id": 888777666, "first_name": "Real Clone", "username": "redhair_new", "is_bot": False},
+                    "text": "renamed!",
+                },
+            })
+            assert "SangMata+ Live Change Detected" in [p for m, p in captured_calls if m == "sendMessage"][-1]["text"]
+
             post_upd({
                 "update_id": 2025,
                 "callback_query": {

@@ -1,4 +1,5 @@
 import asyncio
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from app.renderers import (
     build_intel_inline_markup,
     build_ownership_picker_keyboard,
     build_peer_picker_keyboard,
+    render_batch_rich_html,
     render_compare_rich_html,
     render_geo_rich_html,
     render_history_rich_html,
@@ -272,6 +274,7 @@ class BotRouter:
                 self.mtproto.invalidate_peer(int(uid))
                 if u.get("username"):
                     self.mtproto.invalidate_peer(u["username"])
+                await self._maybe_broadcast_group_sg(msg, int(uid), fname, changes)
 
         for ch_key in ("sender_chat", "chat"):
             ch = msg.get(ch_key) or {}
@@ -280,6 +283,22 @@ class BotRouter:
                 ch_changes = await self.db.record_passive_observation(int(cid), ch.get("type", "channel"), ch["title"], ch.get("username"))
                 if ch_changes:
                     self.mtproto.invalidate_peer(int(cid))
+
+    async def _maybe_broadcast_group_sg(self, msg: dict[str, Any], target_uid: int, label_name: str, changes: list[dict[str, Any]]) -> None:
+        chat = msg.get("chat") or {}
+        cid = chat.get("id")
+        if not cid or chat.get("type", "private") == "private":
+            return
+        if (await self.db.get_settings()).get(f"SG_GROUP_{cid}", "false") != "true":
+            return
+        lines = "\n".join(
+            f"• <b>{_esc(c['field'])}</b>: <code>{_esc(c['old'] or '∅')}</code> ➔ <b>{_esc(c['new'] or '∅')}</b>"
+            for c in changes
+        )
+        await self.bot_api.send_message(
+            cid,
+            f"👁️ <b>SangMata+ Live Change Detected</b>\n👤 <b>{_esc(label_name)}</b> (<code>{target_uid}</code>)\n{lines}",
+        )
 
     async def _on_message(self, msg: dict[str, Any]) -> None:
         chat = msg.get("chat") or {}
@@ -445,11 +464,21 @@ class BotRouter:
 
         # 4. Forwarded Message inspection (private DM only to avoid group spam)
         if is_private and "forward_origin" in msg and not (msg.get("text") or "").startswith("/"):
-            await self._handle_forward_origin(chat_id, msg_id, uid, msg["forward_origin"])
+            await self._handle_forward_origin(chat_id, msg_id, uid, msg["forward_origin"], via_bot=msg.get("via_bot"), sticker=msg.get("sticker"))
             return
 
         text = (msg.get("text") or msg.get("caption") or "").strip()
         if not text:
+            return
+
+        # SangMata reply shortcuts in groups ("history" / "allhistory" without slash on a reply)
+        if not is_private and msg.get("reply_to_message") and text.lower() in ("history", "allhistory"):
+            rep_t, hint = self._extract_reply_target_and_hint(msg)
+            if rep_t:
+                await self._handle_history_cmd(
+                    chat_id, msg_id, uid, rep_t, hint=hint, thread_id=thread_id, ephem=ephemeral_group,
+                    is_private=False, deep=(text.lower() == "allhistory"),
+                )
             return
 
         # Strip @botusername suffix in groups
@@ -547,44 +576,43 @@ class BotRouter:
             await self.bot_api.send_rich_message(chat_id, rich, fb, reply_to_message_id=msg_id, message_thread_id=thread_id, ephemeral_params=ephemeral_group)
             return
 
-        if cmd_lower == "/history":
+        if cmd_lower in ("/history", "/allhistory", "/check_name", "/check_username", "/impostor"):
             rep_t, hint = self._extract_reply_target_and_hint(msg)
             target = rest or rep_t or str(uid)
-            # Live force_refresh check so recent Name/@Username/PFP edits are caught immediately!
-            res = await self.intel.lookup(target, actor_id=uid, force_refresh=True, fallback_hint=hint)
-            if not res.get("ok"):
-                await self.bot_api.send_message(chat_id, f"⚠️ {_esc(res.get('error'))}", reply_to_message_id=msg_id)
+            focus = "name" if cmd_lower == "/check_name" else ("username" if cmd_lower == "/check_username" else "all")
+            await self._handle_history_cmd(
+                chat_id, msg_id, uid, target, hint=hint, thread_id=thread_id, ephem=ephemeral_group,
+                is_private=is_private, deep=(cmd_lower in ("/allhistory", "/impostor")), focus=focus,
+            )
+            return
+
+        if cmd_lower in ("/sg_on", "/sg_off"):
+            if is_private:
+                await self.bot_api.send_message(chat_id, "ℹ️ Use <code>/sg_on</code> or <code>/sg_off</code> inside a group to toggle automatic member Name/Username change alerts!", reply_to_message_id=msg_id)
                 return
-            data = res["intel"]
-            eid = data.get("entity_id") or target
-            etype = data.get("entity_type") or "user"
-            t_arg = (data.get("username") or "").lstrip("@") or eid
-            pfp_tl, is_w, arch_hits = await asyncio.gather(
-                self.mtproto.get_pfp_timeline(t_arg) if (self.mtproto.enabled and int(data.get("pfp_count") or 0) > 0) else asyncio.sleep(0, result=[]),
-                self.db.is_watched(entity_id=data.get("entity_id")),
-                asyncio.wait_for(self.mtproto.search_archive_mentions(eid, data.get("all_usernames"), deep=False), timeout=1.5) if (self.mtproto.enabled and isinstance(eid, int) and not (res.get("history") or [])) else asyncio.sleep(0, result=[]),
-                return_exceptions=True,
+            is_admin = uid in self.settings.admin_ids
+            if not is_admin:
+                cm = await self.bot_api.call("getChatMember", {"chat_id": chat_id, "user_id": uid})
+                st = (cm.get("result") or {}).get("status", "")
+                is_admin = st in ("creator", "administrator")
+            if not is_admin:
+                await self.bot_api.send_message(chat_id, "🔒 Group admins only.", reply_to_message_id=msg_id)
+                return
+            enabled = cmd_lower == "/sg_on"
+            await self.db.set_setting(f"SG_GROUP_{chat_id}", "true" if enabled else "false")
+            await self.bot_api.send_message(
+                chat_id,
+                f"{'🟢' if enabled else '⚪'} <b>SangMata+ Group Auto-Alerts {'ON' if enabled else 'OFF'}</b> for this group!",
+                reply_to_message_id=msg_id,
             )
-            rich, fb = render_history_rich_html(
-                data.get("full_name", target),
-                eid,
-                res.get("history") or [],
-                self.bot_username,
-                first_seen_ts=data.get("first_seen_ts"),
-                lookup_count=int(data.get("lookup_count") or 1),
-                current_username=data.get("username"),
-                is_watched=bool(is_w) if not isinstance(is_w, Exception) else False,
-                pfp_timeline=[] if isinstance(pfp_tl, Exception) else pfp_tl,
-                archive_mentions=[] if isinstance(arch_hits, Exception) else arch_hits,
-            )
-            mk = build_history_inline_markup(
-                eid,
-                etype=etype,
-                is_watched=bool(is_w),
-                public_url="" if not is_private else self.settings.public_url,
-                username=(data.get("username") or ""),
-            )
-            await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, reply_to_message_id=msg_id, message_thread_id=thread_id, ephemeral_params=ephemeral_group)
+            return
+
+        if cmd_lower == "/batch":
+            tokens = [t for t in re.split(r"[\s,]+", rest) if t]
+            if not tokens:
+                await self.bot_api.send_message(chat_id, "🪪 <b>Batch ID &amp; Intel Mode:</b>\nSend <code>/batch @user1 @user2 123456 t.me/channel</code> (up to 10 targets) — 100% Free!", reply_to_message_id=msg_id)
+                return
+            await self._handle_batch_lookup(chat_id, msg_id, uid, tokens, thread_id=thread_id, ephem=ephemeral_group)
             return
 
         if cmd_lower in ("/track", "/watch"):
@@ -676,9 +704,106 @@ class BotRouter:
                 res = await self.intel.lookup(uid, actor_id=uid, fallback_hint=self._hint_from_tg_user(sender))
                 await self._send_intel_card(chat_id, res, reply_to_id=msg_id, is_group=False)
                 return
+            # Auto-detect Multi-Target Batch ID/Username paste (2-10 valid targets in one DM!)
+            parts_dm = [t.strip(",;") for t in re.split(r"[\s,]+", text) if t.strip(",;")]
+            if 2 <= len(parts_dm) <= 10 and all(
+                re.match(r"^(@[A-Za-z0-9_]{3,}|-?\d{5,15}|(https?://)?(t\.me|telegram\.me)/\S+|tg://\S+|\+\d{6,15})$", p, flags=re.IGNORECASE)
+                for p in parts_dm
+            ):
+                await self._handle_batch_lookup(chat_id, msg_id, uid, parts_dm)
+                return
             self._bg(self.db.touch_user(uid, inc_lookup=True))
             res = await self.intel.lookup(text, actor_id=uid)
             await self._send_intel_card(chat_id, res, reply_to_id=msg_id, is_group=False)
+
+    async def _handle_batch_lookup(
+        self,
+        chat_id: int,
+        msg_id: int,
+        uid: int,
+        targets: list[str],
+        thread_id: int | None = None,
+        ephem: dict[str, Any] | None = None,
+    ) -> None:
+        self._bg(self.db.touch_user(uid, inc_lookup=True))
+        res = await self.intel.batch_lookup(targets, actor_id=uid)
+        if not res.get("ok"):
+            await self.bot_api.send_message(chat_id, f"⚠️ {_esc(res.get('error'))}", reply_to_message_id=msg_id)
+            return
+        rich, fb, mk = render_batch_rich_html(res, self.bot_username)
+        await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, reply_to_message_id=msg_id, message_thread_id=thread_id, ephemeral_params=ephem)
+
+    async def _handle_history_cmd(
+        self,
+        chat_id: int,
+        msg_id: int | None,
+        uid: int,
+        target: str | int,
+        hint: dict[str, Any] | None = None,
+        thread_id: int | None = None,
+        ephem: dict[str, Any] | None = None,
+        is_private: bool = True,
+        deep: bool = False,
+        focus: str = "all",
+        edit_msg_id: int | None = None,
+    ) -> None:
+        res = await self.intel.lookup(target, actor_id=uid, force_refresh=True, fallback_hint=hint)
+        data = res.get("intel") if res.get("ok") else (
+            await self.db.get_snapshot(entity_id=int(target) if str(target).lstrip("-").isdigit() else None)
+        )
+        if not data:
+            await self.bot_api.send_message(chat_id, f"⚠️ {_esc(res.get('error') or 'Not found')}", reply_to_message_id=msg_id)
+            return
+        eid = data.get("entity_id") or target
+        eid_int = eid if isinstance(eid, int) else (int(eid) if str(eid).lstrip("-").isdigit() else None)
+        etype = data.get("entity_type") or "user"
+        hist = res.get("history") if res.get("ok") else await self.db.get_history(entity_id=eid_int, limit=40)
+        t_arg = (data.get("username") or "").lstrip("@") or eid
+        pfp_tl, is_w, collisions, arch_hits, common_chats = await asyncio.gather(
+            self.mtproto.get_pfp_timeline(t_arg) if (self.mtproto.enabled and int(data.get("pfp_count") or 0) > 0 and focus == "all") else asyncio.sleep(0, result=[]),
+            self.db.is_watched(entity_id=eid_int),
+            self.db.find_collisions(eid_int, data.get("all_usernames"), data.get("full_name") or ""),
+            (
+                self.mtproto.search_archive_mentions(eid_int, data.get("all_usernames"), deep=True)
+                if deep and self.mtproto.enabled and eid_int
+                else (
+                    asyncio.wait_for(self.mtproto.search_archive_mentions(eid_int, data.get("all_usernames"), deep=False), timeout=1.5)
+                    if self.mtproto.enabled and eid_int and (focus != "all" or not (hist or []))
+                    else asyncio.sleep(0, result=[])
+                )
+            ),
+            self.mtproto.get_common_chats(t_arg) if (deep and self.mtproto.enabled and etype == "user") else asyncio.sleep(0, result=[]),
+            return_exceptions=True,
+        )
+        is_w_b = False if isinstance(is_w, Exception) else bool(is_w)
+        rich, fb = render_history_rich_html(
+            data.get("full_name", str(target)),
+            eid,
+            hist or [],
+            self.bot_username,
+            first_seen_ts=data.get("first_seen_ts"),
+            lookup_count=int(data.get("lookup_count") or 1),
+            current_username=data.get("username"),
+            is_watched=is_w_b,
+            pfp_timeline=[] if isinstance(pfp_tl, Exception) else pfp_tl,
+            archive_mentions=[] if isinstance(arch_hits, Exception) else arch_hits,
+            common_chats=[] if isinstance(common_chats, Exception) else common_chats,
+            collisions=[] if isinstance(collisions, Exception) else collisions,
+            focus=focus,
+        )
+        mk = build_history_inline_markup(
+            eid,
+            etype=etype,
+            is_watched=is_w_b,
+            public_url="" if not is_private else self.settings.public_url,
+            username=(data.get("username") or ""),
+        )
+        if edit_msg_id:
+            ed = await self.bot_api.edit_rich_message(chat_id, edit_msg_id, rich, reply_markup=mk)
+            if not ed.get("ok") and "not modified" not in str(ed.get("description") or "").lower():
+                await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, ephemeral_params=ephem)
+        else:
+            await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, reply_to_message_id=msg_id, message_thread_id=thread_id, ephemeral_params=ephem)
 
     async def _handle_whatiown(
         self,
@@ -790,7 +915,7 @@ class BotRouter:
             return str(fu.get("username") or fu["id"]), self._hint_from_tg_user(fu)
         return None, None
 
-    async def _handle_forward_origin(self, chat_id: int, msg_id: int, actor_id: int, fo: dict[str, Any]) -> None:
+    async def _handle_forward_origin(self, chat_id: int, msg_id: int, actor_id: int, fo: dict[str, Any], via_bot: dict[str, Any] | None = None, sticker: dict[str, Any] | None = None) -> None:
         ftype = fo.get("type")
         if ftype == "user" and fo.get("sender_user"):
             su = fo["sender_user"]
@@ -807,12 +932,22 @@ class BotRouter:
         elif ftype == "hidden_user":
             name = fo.get("sender_user_name", "Hidden User")
             dt = fo.get("date")
+            extra_rows = ""
+            if via_bot and via_bot.get("id"):
+                extra_rows += f"<tr><th>🤖 Via Inline Bot</th><td>@{_esc(via_bot.get('username') or 'bot')} (<code>{via_bot['id']}</code>)</td></tr>"
+            if sticker and sticker.get("set_name"):
+                ss = _esc(sticker["set_name"])
+                extra_rows += f'<tr><th>🎭 Sticker Pack</th><td><a href="https://t.me/addstickers/{ss}">{ss}</a></td></tr>'
+            possible = await self.db.list_snapshots(q=name, limit=3) if len(name) >= 3 else []
+            if possible:
+                cand_txt = "<br>".join(f"<code>{p.get('entity_id')}</code> — {_esc(p.get('title'))}" for p in possible[:3])
+                extra_rows += f"<tr><th>🔎 Archive Name Matches</th><td>{cand_txt}<br><small><i>Unverified display-name match</i></small></td></tr>"
             rich = (
                 f"<h3>🔒 Forwarded Message — Hidden Identity</h3>"
                 f"<table bordered striped compact>"
                 f"<tr><th>Display Name</th><td>{_esc(name)}</td></tr>"
                 f"<tr><th>Privacy</th><td>User enabled <b>Private Forwards</b> — Telegram hides their numeric User ID.</td></tr>"
-                f"<tr><th>Original Date</th><td><code>{dt}</code></td></tr>"
+                f"<tr><th>Original Date</th><td><code>{dt}</code></td></tr>{extra_rows}"
                 f"</table>"
             )
             await self.bot_api.send_rich_message(chat_id, rich, f"🔒 <b>Hidden Forward:</b> {_esc(name)}", reply_to_message_id=msg_id)
@@ -915,10 +1050,15 @@ class BotRouter:
             f"<tr><td><code>/info [target]</code></td><td>Full Dossier (DC, Age, Badges, Gifts, Bio)</td></tr>"
             f"<tr><td><code>/id</code></td><td>Chat, Topic, User, Reply &amp; Forward IDs</td></tr>"
             f"<tr><td><code>/compare a b</code></td><td>Compare 2 Users, Bots, or Channels</td></tr>"
-            f"<tr><td><code>/history [target]</code></td><td>Name, @Username &amp; Bio Change Log</td></tr>"
+            f"<tr><td><code>/batch a b c</code></td><td>Bulk ID &amp; Intel Resolver (up to 10 targets, Free)</td></tr>"
+            f"<tr><td><code>/history [target]</code></td><td>SangMata+ Name, Username, Bio &amp; PFP History</td></tr>"
+            f"<tr><td><code>/allhistory [target]</code></td><td>Full History + Common Groups + Archive Deep Scan</td></tr>"
+            f"<tr><td><code>/check_name</code> · <code>/check_username</code></td><td>Focused Past Names / Handles &amp; Clone Check</td></tr>"
+            f"<tr><td><code>/sg_on</code> · <code>/sg_off</code></td><td>Auto-Alert Name/Username Changes in Group</td></tr>"
             f"<tr><td><code>/risk [target]</code></td><td>Trust &amp; Risk Score (0–100) Radar</td></tr>"
             f"<tr><td><code>/pfp [target]</code></td><td>Download Multi-PFP HD Gallery</td></tr>"
             f"<tr><td><code>/vcard [target]</code></td><td>Export Downloadable .vcf Contact Card</td></tr>"
+            f"<tr><td><code>/whatiown</code> · <code>/leftowned</code></td><td>Owned &amp; Left Channel Vault (Owner)</td></tr>"
             f"<tr><td><code>/ping</code></td><td>Live Bot, MTProto &amp; DB Latency Check</td></tr>"
             f"</table>"
             f"<p>Inline Mode: Type <code>@{_esc(self.bot_username)} @username</code> in any chat!</p>"
@@ -968,6 +1108,11 @@ class BotRouter:
                 if fid:
                     rows.append(f"<tr><td><b>Forward Origin ID</b></td><td><code>{fid}</code></td></tr>")
                     copy_target = str(fid)
+            if rep.get("via_bot"):
+                vb = rep["via_bot"]
+                rows.append(f"<tr><td><b>Via Bot ID</b></td><td><code>{vb.get('id')}</code> (@{_esc(vb.get('username') or 'bot')})</td></tr>")
+            if rep.get("sticker") and rep["sticker"].get("set_name"):
+                rows.append(f"<tr><td><b>Sticker Set</b></td><td><code>{_esc(rep['sticker']['set_name'])}</code></td></tr>")
 
         rich = f"<h3>🆔 Quick ID Extractor</h3><table bordered striped compact><tr><th>Entity</th><th>ID</th></tr>{''.join(rows)}</table>"
         fb = f"🆔 <b>Quick IDs</b>\n• You: <code>{uid}</code>\n• Chat: <code>{chat_id}</code>"
@@ -1102,6 +1247,13 @@ class BotRouter:
             await self.bot_api.edit_rich_message(chat_id, msg.get("message_id"), rich, reply_markup=mk, media_items=photo_items)
             return
 
+        if action == "batlook" and len(parts) >= 2:
+            tgt_id = data.split(":", 1)[1]
+            await _ack("🔍 Opening Full Dossier...")
+            res = await self.intel.lookup(tgt_id, actor_id=uid)
+            await self._send_intel_card(chat_id, res, reply_to_id=msg.get("message_id"), is_group=is_group)
+            return
+
         if action == "wonop":
             await _ack("")
             return
@@ -1166,46 +1318,16 @@ class BotRouter:
         if action in ("hist", "histref", "histdeep") and len(parts) == 3:
             eid_str = parts[2]
             await _ack("🔍 Deep Scanning Archive..." if action == "histdeep" else ("🔄 Refreshing Live History..." if action == "histref" else "🕰️ Checking Live History..."))
-            res = await self.intel.lookup(eid_str, actor_id=uid, force_refresh=True)
-            data = res.get("intel") if res.get("ok") else (await self.db.get_snapshot(entity_id=int(eid_str) if eid_str.lstrip("-").isdigit() else None) or {})
-            eid = data.get("entity_id") or (int(eid_str) if eid_str.lstrip("-").isdigit() else None)
-            hist = res.get("history") if res.get("ok") else await self.db.get_history(entity_id=eid, limit=40)
-            t_arg = (data.get("username") or "").lstrip("@") or (eid or eid_str)
-            coros = [
-                self.db.is_watched(entity_id=eid),
-                self.mtproto.get_pfp_timeline(t_arg) if (self.mtproto.enabled and int(data.get("pfp_count") or 0) > 0) else asyncio.sleep(0, result=[]),
-            ]
-            if action == "histdeep" and self.mtproto.enabled and eid:
-                coros.append(self.mtproto.search_archive_mentions(eid, data.get("all_usernames"), deep=True))
-            elif self.mtproto.enabled and eid and not (hist or []):
-                coros.append(asyncio.wait_for(self.mtproto.search_archive_mentions(eid, data.get("all_usernames"), deep=False), timeout=1.5))
-            else:
-                coros.append(asyncio.sleep(0, result=[]))
-            is_w, pfp_tl, arch_hits = await asyncio.gather(*coros, return_exceptions=True)
-            is_w_b = bool(is_w) if not isinstance(is_w, Exception) else False
-            pfp_l = [] if isinstance(pfp_tl, Exception) else pfp_tl
-            arch_l = [] if isinstance(arch_hits, Exception) else arch_hits
-            title = data.get("full_name") or eid_str
-            rich, fb = render_history_rich_html(
-                title, eid_str, hist or [], self.bot_username,
-                first_seen_ts=data.get("first_seen_ts"),
-                lookup_count=int(data.get("lookup_count") or 1),
-                current_username=data.get("username"),
-                is_watched=is_w_b,
-                pfp_timeline=pfp_l,
-                archive_mentions=arch_l,
+            await self._handle_history_cmd(
+                chat_id,
+                None,
+                uid or 0,
+                eid_str,
+                ephem=ephem_cb,
+                is_private=not is_group,
+                deep=(action == "histdeep"),
+                edit_msg_id=msg.get("message_id") if action in ("histref", "histdeep") else None,
             )
-            mk = build_history_inline_markup(
-                eid_str, etype=parts[1], is_watched=is_w_b,
-                public_url="" if is_group else self.settings.public_url,
-                username=(data.get("username") or ""),
-            )
-            if action in ("histref", "histdeep"):
-                ed = await self.bot_api.edit_rich_message(chat_id, msg.get("message_id"), rich, reply_markup=mk)
-                if not ed.get("ok") and "not modified" not in str(ed.get("description") or "").lower():
-                    await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, ephemeral_params=ephem_cb)
-            else:
-                await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, ephemeral_params=ephem_cb)
             return
 
         await _ack("⏳ Fetching...")
@@ -1293,13 +1415,35 @@ class BotRouter:
             title = data.get("full_name") or data.get("title") or target
             eid_label = data.get("entity_id") or data.get("phone_number") or ""
             dc_label = data.get("datacenter") or "Telegram"
+            instant_id_txt = f"🆔 <b>{_esc(title)}</b>\n• ID: <code>{_esc(eid_label)}</code>\n• Handle: {('@' + _esc(data['username'])) if data.get('username') else '<i>None</i>'}\n• DC: {_esc(dc_label)}"
+            _, hist_fb = render_history_rich_html(
+                title, eid_label, res.get("history") or [], self.bot_username,
+                first_seen_ts=data.get("first_seen_ts"), lookup_count=int(data.get("lookup_count") or 1),
+                current_username=data.get("username"),
+            )
             results = [
+                {
+                    "type": "article",
+                    "id": f"id_{eid_label}_{int(time.time())}",
+                    "title": f"🆔 Instant ID: {eid_label} — {title}",
+                    "description": f"Tap to drop Permanent ID + DC ({data.get('latency_ms', 0)}ms)",
+                    "input_message_content": {"message_text": instant_id_txt, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}},
+                    "reply_markup": {"inline_keyboard": [[{"text": f"📋 Copy ID ({eid_label})", "copy_text": {"text": str(eid_label)}, "style": "success"}]]},
+                },
                 {
                     "type": "article",
                     "id": f"full_{eid_label}_{int(time.time())}",
                     "title": f"🪪 Full Dossier — {title}",
                     "description": f"ID: {eid_label} · {dc_label} · Trust {data['risk']['score']}/100 ({data.get('latency_ms', 0)}ms)",
                     "input_message_content": {"message_text": full_html, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}},
+                    "reply_markup": markup,
+                },
+                {
+                    "type": "article",
+                    "id": f"hist_{eid_label}_{int(time.time())}",
+                    "title": f"🕰️ SangMata+ History — {title} ({len(res.get('history') or [])} changes)",
+                    "description": f"Name & Username History · Tracked since first lookup",
+                    "input_message_content": {"message_text": hist_fb, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}},
                     "reply_markup": markup,
                 },
                 {

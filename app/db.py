@@ -716,6 +716,47 @@ class Database:
         )
         return int(row["entity_id"]) if row and row.get("entity_id") else None
 
+    async def find_collisions(self, entity_id: int | None, usernames: list[str] | None, full_name: str = "") -> list[dict[str, Any]]:
+        """Detect reclaimed @handles or display-name clones/impostors across different Entity IDs."""
+        if not entity_id:
+            return []
+        hits: list[dict[str, Any]] = []
+        seen_eids: set[int] = set()
+        for un in (usernames or [])[:3]:
+            ul = (un or "").strip().lstrip("@").lower()
+            if not ul:
+                continue
+            rows_su = await self._fetchall(
+                "SELECT entity_id, title, updated_at FROM entity_snapshots WHERE entity_id IS NOT NULL AND entity_id != ? AND LOWER(username) = ? ORDER BY updated_at DESC LIMIT 4",
+                entity_id, ul,
+            )
+            for r in rows_su:
+                oid = int(r["entity_id"])
+                if oid not in seen_eids:
+                    seen_eids.add(oid)
+                    hits.append({"kind": f"@{un} active on other peer ({r.get('title') or oid})", "other_id": oid, "at": r.get("updated_at")})
+            rows_h = await self._fetchall(
+                "SELECT entity_id, MAX(detected_at) AS detected_at FROM entity_history WHERE entity_id IS NOT NULL AND entity_id != ? AND field_name IN ('Username', 'username', 'Extra Usernames') AND (LOWER(old_value) = ? OR LOWER(new_value) = ?) GROUP BY entity_id ORDER BY detected_at DESC LIMIT 4",
+                entity_id, ul, ul,
+            )
+            for r in rows_h:
+                oid = int(r["entity_id"])
+                if oid not in seen_eids:
+                    seen_eids.add(oid)
+                    hits.append({"kind": f"@{un} handle reuse", "other_id": oid, "at": r.get("detected_at")})
+        nm = (full_name or "").strip().lower()
+        if len(nm) >= 3 and not nm.startswith("user "):
+            rows_s = await self._fetchall(
+                "SELECT entity_id, username, updated_at FROM entity_snapshots WHERE entity_id IS NOT NULL AND entity_id != ? AND LOWER(title) = ? ORDER BY updated_at DESC LIMIT 4",
+                entity_id, nm,
+            )
+            for r in rows_s:
+                oid = int(r["entity_id"])
+                if oid not in seen_eids:
+                    seen_eids.add(oid)
+                    hits.append({"kind": f"Same name clone (@{r.get('username') or 'no_un'})", "other_id": oid, "at": r.get("updated_at")})
+        return hits[:5]
+
     async def watch_peer(self, target_key: str, entity_id: int | None, username: str | None, entity_type: str, full_name: str, watcher_id: int, notify: bool = True) -> None:
         now = time.time()
         nval = notify if self.is_pg else (1 if notify else 0)

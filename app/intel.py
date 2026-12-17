@@ -521,3 +521,45 @@ class IntelligenceService:
                 "safer": a["full_name"] if a["risk"]["score"] >= b["risk"]["score"] else b["full_name"],
             },
         }
+
+    async def batch_lookup(self, raw_targets: list[str], actor_id: int | None = None) -> dict[str, Any]:
+        """Parallel multi-target ID & intel resolver (@username_to_id_bot Pro capability for FREE)."""
+        t0 = time.perf_counter()
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw_t in raw_targets:
+            tok = raw_t.strip().strip(",;")
+            if not tok or tok.lower() in seen:
+                continue
+            seen.add(tok.lower())
+            cleaned.append(tok)
+            if len(cleaned) >= 10:
+                break
+        if not cleaned:
+            return {"ok": False, "error": "Provide 1–10 usernames, IDs, or t.me links."}
+
+        raw_res = await asyncio.gather(*(self.lookup(t, actor_id=actor_id) for t in cleaned), return_exceptions=True)
+        items: list[dict[str, Any]] = []
+        for q, r in zip(cleaned, raw_res):
+            if isinstance(r, Exception) or not isinstance(r, dict) or not r.get("ok"):
+                err = str(r) if isinstance(r, Exception) else ((r or {}).get("error") or "Not found")
+                items.append({"query": q, "ok": False, "error": err})
+            else:
+                d = r["intel"]
+                items.append({
+                    "query": q,
+                    "ok": True,
+                    "entity_id": d.get("entity_id"),
+                    "full_name": d.get("full_name") or d.get("title") or q,
+                    "username": d.get("username"),
+                    "entity_type": d.get("entity_type", "user"),
+                    "dc_id": d.get("dc_id"),
+                    "region": d.get("region") or "",
+                    "risk": d.get("risk") or {"score": 60, "emoji": "✅"},
+                    "latency_ms": d.get("latency_ms", 0),
+                })
+        return {
+            "ok": True,
+            "latency_ms": max(1, round((time.perf_counter() - t0) * 1000)),
+            "items": items,
+        }
