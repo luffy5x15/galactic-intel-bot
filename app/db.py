@@ -175,6 +175,10 @@ class Database:
         self.is_pg = bool(database_url and asyncpg is not None)
         self._pool = None
         self._sqlite: aiosqlite.Connection | None = None
+        self._settings_cache: tuple[float, dict[str, str]] | None = None
+        self._hidden_cache: tuple[float, set[str]] | None = None
+        self._ban_cache: dict[int, tuple[float, tuple[bool, str]]] = {}
+        self._touch_cache: dict[int, float] = {}
 
     async def init(self) -> None:
         if self.is_pg:
@@ -251,11 +255,15 @@ class Database:
                 await self._exec("INSERT INTO settings (key, value) VALUES (?, ?)", k, v)
 
     async def get_settings(self) -> dict[str, str]:
+        now = time.time()
+        if self._settings_cache and (now - self._settings_cache[0]) < 20.0:
+            return dict(self._settings_cache[1])
         rows = await self._fetchall("SELECT key, value FROM settings")
         merged = dict(DEFAULT_SETTINGS)
         for r in rows:
             merged[r["key"]] = r["value"]
-        return merged
+        self._settings_cache = (now, merged)
+        return dict(merged)
 
     async def set_setting(self, key: str, value: str) -> None:
         if self.is_pg:
@@ -266,9 +274,16 @@ class Database:
             )
         else:
             await self._exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", key, value)
+        self._settings_cache = None
 
     async def touch_user(self, user_id: int, first_name: str = "", username: str = "", inc_lookup: bool = False) -> dict[str, Any]:
         now = time.time()
+        # Avoid redundant DB write round-trips when user was already touched recently without lookup increment
+        if not inc_lookup:
+            last_t = self._touch_cache.get(user_id, 0.0)
+            if (now - last_t) < 45.0:
+                return {"user_id": user_id, "cached": True}
+
         row = await self._fetchone("SELECT * FROM users WHERE user_id = ?", user_id)
         if not row:
             await self._exec(
@@ -281,6 +296,7 @@ class Database:
                 now,
                 now,
             )
+            self._touch_cache[user_id] = now
             return {"user_id": user_id, "is_banned": False, "lookups_made": 1 if inc_lookup else 0}
 
         new_count = int(row.get("lookups_made") or 0) + (1 if inc_lookup else 0)
@@ -292,14 +308,19 @@ class Database:
             now,
             user_id,
         )
+        self._touch_cache[user_id] = now
         row["lookups_made"] = new_count
         return row
 
     async def is_user_banned(self, user_id: int) -> tuple[bool, str]:
+        now = time.time()
+        hit = self._ban_cache.get(user_id)
+        if hit and (now - hit[0]) < 20.0:
+            return hit[1]
         row = await self._fetchone("SELECT is_banned, ban_reason FROM users WHERE user_id = ?", user_id)
-        if not row:
-            return False, ""
-        return bool(row.get("is_banned")), row.get("ban_reason") or ""
+        res = (bool(row.get("is_banned")), row.get("ban_reason") or "") if row else (False, "")
+        self._ban_cache[user_id] = (now, res)
+        return res
 
     async def set_user_ban(self, user_id: int, banned: bool, reason: str = "") -> None:
         now = time.time()
@@ -312,6 +333,7 @@ class Database:
                 "INSERT INTO users (user_id, first_name, username, is_banned, ban_reason, lookups_made, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
                 user_id, "", "", val, reason, now, now
             )
+        self._ban_cache[user_id] = (now, (banned, reason))
 
     async def touch_group(self, chat_id: int, title: str = "", chat_type: str = "", username: str = "", member_count: int = 0) -> None:
         now = time.time()
@@ -329,15 +351,15 @@ class Database:
             )
 
     async def is_contact_hidden(self, entity_id: int | None, username: str | None) -> bool:
-        keys = []
-        if entity_id:
-            keys.append(str(entity_id))
-        if username:
-            keys.append(username.lstrip("@").lower())
-        for k in keys:
-            row = await self._fetchone("SELECT target_key FROM hidden_contacts WHERE target_key = ?", k)
-            if row:
-                return True
+        now = time.time()
+        if not self._hidden_cache or (now - self._hidden_cache[0]) >= 20.0:
+            rows = await self._fetchall("SELECT target_key FROM hidden_contacts")
+            self._hidden_cache = (now, {r["target_key"].lower() for r in rows})
+        hidden = self._hidden_cache[1]
+        if entity_id and str(entity_id) in hidden:
+            return True
+        if username and username.lstrip("@").lower() in hidden:
+            return True
         return False
 
     async def add_hidden_contact(self, target: str, label: str = "") -> None:
@@ -350,10 +372,12 @@ class Database:
             )
         else:
             await self._exec("INSERT OR IGNORE INTO hidden_contacts (target_key, label, added_at) VALUES (?, ?, ?)", key, label or key, now)
+        self._hidden_cache = None
 
     async def remove_hidden_contact(self, target: str) -> None:
         key = target.strip().lstrip("@").lower()
         await self._exec("DELETE FROM hidden_contacts WHERE target_key = ?", key)
+        self._hidden_cache = None
 
     async def list_hidden_contacts(self) -> list[dict[str, Any]]:
         return await self._fetchall("SELECT target_key, label, added_at FROM hidden_contacts ORDER BY added_at DESC")

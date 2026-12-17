@@ -6,7 +6,7 @@ from typing import Any
 
 from app.bot_api import BotApiClient
 from app.db import Database
-from app.mtproto import DC_REGION_SHORT, DC_REGIONS, MtprotoBridge
+from app.mtproto import DC_REGION_SHORT, DC_REGIONS, MtprotoBridge, decode_bot_file_id_dc
 
 # Calibrated Telegram User ID -> Unix timestamp milestones (Est.)
 ID_AGE_POINTS: list[tuple[int, int]] = [
@@ -136,20 +136,51 @@ def lookup_phone_meta(raw_phone: str) -> dict[str, Any]:
     }
 
 
+def build_entity_vcard(intel: dict[str, Any]) -> str:
+    """Build a standard vCard 3.0 payload for any inspected Telegram peer or contact."""
+    name = (intel.get("full_name") or intel.get("title") or "Telegram Entity").replace("\n", " ")
+    lines = ["BEGIN:VCARD", "VERSION:3.0", f"FN:{name}"]
+    if intel.get("phone_number") and not intel.get("phone_hidden_by_admin"):
+        lines.append(f"TEL;TYPE=CELL:{intel['phone_number']}")
+    un = (intel.get("username") or "").lstrip("@")
+    if un:
+        lines.append(f"URL:https://t.me/{un}")
+    elif intel.get("entity_id"):
+        lines.append(f"URL:tg://user?id={intel['entity_id']}")
+    notes = [
+        f"ID: {intel.get('entity_id') or 'N/A'}",
+        f"Type: {intel.get('entity_type', 'user')}",
+        f"DC: {intel.get('datacenter', 'Unknown')}",
+    ]
+    if intel.get("bio"):
+        notes.append("Bio: " + str(intel["bio"]).replace("\n", " ")[:180])
+    lines.append("NOTE:" + " | ".join(notes))
+    lines.append("END:VCARD")
+    return "\n".join(lines)
+
+
 def parse_target(raw_input: str) -> dict[str, Any]:
     s = (raw_input or "").strip()
     if not s:
         return {"kind": "empty", "target": ""}
 
+    # Deep links: tg://user?id=123 or tg://resolve?domain=username
+    m_tg_uid = re.match(r"^tg://user\?id=(-?\d+)", s, re.I)
+    if m_tg_uid:
+        return {"kind": "peer", "target": int(m_tg_uid.group(1))}
+    m_tg_dom = re.match(r"^tg://resolve\?domain=([A-Za-z][A-Za-z0-9_]{2,31})", s, re.I)
+    if m_tg_dom:
+        return {"kind": "peer", "target": m_tg_dom.group(1)}
+
     # Phone number (+91987...) or t.me/+phone
-    m_tg_phone = re.match(r"^(?:https?://)?t\.me/\+(\d{6,16})$", s, re.I)
+    m_tg_phone = re.match(r"^(?:https?://)?(?:telegram\.me|telegram\.dog|t\.me)/\+(\d{6,16})/?$", s, re.I)
     if m_tg_phone:
         return {"kind": "phone", "target": f"+{m_tg_phone.group(1)}"}
     if re.match(r"^\+[\d\s\-()]{6,20}$", s):
         return {"kind": "phone", "target": "+" + re.sub(r"\D", "", s)}
 
     # t.me/c/<internal_cid>/<post_id>
-    m_priv = re.match(r"^(?:https?://)?t\.me/c/(\d+)(?:/(\d+))?", s, re.I)
+    m_priv = re.match(r"^(?:https?://)?(?:telegram\.me|telegram\.dog|t\.me)/c/(\d+)(?:/(\d+))?", s, re.I)
     if m_priv:
         return {
             "kind": "peer",
@@ -157,8 +188,8 @@ def parse_target(raw_input: str) -> dict[str, Any]:
             "post_id": int(m_priv.group(2)) if m_priv.group(2) else None,
         }
 
-    # t.me/<username>/<post_id>
-    m_link = re.match(r"^(?:https?://)?t\.me/([A-Za-z][A-Za-z0-9_]{2,31})(?:/(\d+))?", s, re.I)
+    # t.me/<username>/<post_id> or t.me/@username
+    m_link = re.match(r"^(?:https?://)?(?:telegram\.me|telegram\.dog|t\.me)/@?([A-Za-z][A-Za-z0-9_]{2,31})(?:/(\d+))?(?:[?#].*)?$", s, re.I)
     if m_link:
         return {
             "kind": "peer",
@@ -266,6 +297,7 @@ class IntelligenceService:
         force_refresh: bool = False,
         fallback_hint: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        t0 = time.perf_counter()
         parsed = parse_target(str(raw_input))
         if parsed["kind"] == "empty":
             return {"ok": False, "error": "Empty lookup target."}
@@ -273,40 +305,63 @@ class IntelligenceService:
         if parsed["kind"] == "phone":
             phone_data = lookup_phone_meta(parsed["target"])
             phone_data["query"] = str(raw_input)
+            phone_data["latency_ms"] = max(1, round((time.perf_counter() - t0) * 1000))
             return {"ok": True, "intel": phone_data, "history": [], "new_changes": []}
 
         target = parsed["target"]
+        hint_un = (fallback_hint or {}).get("username")
+        hint_eid = (fallback_hint or {}).get("entity_id")
+        mtproto_target = hint_un.lstrip("@") if (hint_un and isinstance(target, int)) else target
+
         intel: dict[str, Any] | None = None
+        bot_chat: dict[str, Any] = {}
 
-        # 1. Try MTProto Hybrid Engine first (rich metadata)
+        # 1. Try MTProto Hybrid Engine first (rich metadata, skip redundant getChat if it succeeds)
         if self.mtproto.enabled:
-            intel = await self.mtproto.inspect_peer(target, bypass_cache=force_refresh)
+            intel = await self.mtproto.inspect_peer(mtproto_target, bypass_cache=force_refresh)
+            # If numeric ID failed and hint didn't have username, check cached snapshot for a known @username
+            if intel is None and isinstance(mtproto_target, int):
+                prev_snap = await self.db.get_snapshot(entity_id=mtproto_target)
+                if prev_snap and prev_snap.get("username"):
+                    intel = await self.mtproto.inspect_peer(prev_snap["username"], bypass_cache=force_refresh)
 
-        # 2. Complement / Fallback with Bot API getChat
-        bot_lookup_arg = f"@{target}" if isinstance(target, str) and not target.lstrip("-").isdigit() else target
-        bot_chat = await self.bot_api.call("getChat", {"chat_id": bot_lookup_arg})
-        if bot_chat.get("ok"):
-            r = bot_chat["result"]
-            if intel is None:
-                intel = await self._intel_from_bot_api(r)
-            else:
-                # Enrich MTProto result with any Bot API only fields
-                if not intel.get("bio") and (r.get("bio") or r.get("description")):
-                    intel["bio"] = r.get("bio") or r.get("description") or ""
-                if not intel.get("username") and r.get("username"):
-                    intel["username"] = r["username"]
-                if r.get("active_usernames"):
-                    for u in r["active_usernames"]:
-                        if u not in intel.get("all_usernames", []):
-                            intel.setdefault("all_usernames", []).append(u)
-        elif fallback_hint and intel is None:
+        # 2. Fallback to Bot API getChat ONLY if MTProto couldn't resolve it (saves 200-400ms!)
+        if intel is None:
+            bot_arg = (
+                f"@{mtproto_target}"
+                if isinstance(mtproto_target, str) and not mtproto_target.lstrip("-").isdigit()
+                else mtproto_target
+            )
+            bot_chat = await self.bot_api.call("getChat", {"chat_id": bot_arg})
+            if bot_chat.get("ok"):
+                intel = await self._intel_from_bot_api(bot_chat["result"])
+
+        # 3. Merge Shared Picker / Forward / Contact fallback_hint (decodes DC ID from shared photo too!)
+        if intel is None and fallback_hint:
             intel = dict(fallback_hint)
+            if not intel.get("dc_id") and intel.get("shared_photo_file_id"):
+                dc_dec = decode_bot_file_id_dc(intel["shared_photo_file_id"])
+                if dc_dec:
+                    intel["dc_id"] = dc_dec
+                    intel["datacenter"] = DC_REGIONS.get(dc_dec, f"DC {dc_dec}")
+                    intel["region"] = DC_REGION_SHORT.get(dc_dec, "Unknown")
+        elif intel is not None and fallback_hint:
+            if fallback_hint.get("shared_photo_file_id"):
+                intel["shared_photo_file_id"] = fallback_hint["shared_photo_file_id"]
+                if not intel.get("pfp_count"):
+                    intel["pfp_count"] = 1
+                if not intel.get("dc_id"):
+                    dc_dec = decode_bot_file_id_dc(fallback_hint["shared_photo_file_id"])
+                    if dc_dec:
+                        intel["dc_id"] = dc_dec
+                        intel["datacenter"] = DC_REGIONS.get(dc_dec, f"DC {dc_dec}")
+                        intel["region"] = DC_REGION_SHORT.get(dc_dec, "Unknown")
 
-        # 3. Fallback to Saved Snapshot Archive if hidden/unavailable
+        # 4. Fallback to Saved Snapshot Archive if hidden/unavailable
         if intel is None:
             snap = await self.db.get_snapshot(
-                entity_id=target if isinstance(target, int) else None,
-                username=target if isinstance(target, str) else "",
+                entity_id=hint_eid or (target if isinstance(target, int) else None),
+                username=hint_un or (target if isinstance(target, str) else ""),
             )
             if snap:
                 snap["source"] = "Snapshot Archive Fallback"
@@ -330,7 +385,7 @@ class IntelligenceService:
         if parsed.get("post_id"):
             intel["referenced_post_id"] = parsed["post_id"]
 
-        # Privacy Check: redact hidden user mobile numbers
+        # Privacy Check: redact hidden user mobile numbers (cached in RAM)
         if await self.db.is_contact_hidden(intel.get("entity_id"), intel.get("username")):
             intel["phone_number"] = ""
             intel["phone_hidden_by_admin"] = True
@@ -352,6 +407,8 @@ class IntelligenceService:
             history = res_db["history"]
             new_changes = res_db["new_changes"]
 
+        intel["latency_ms"] = max(1, round((time.perf_counter() - t0) * 1000))
+
         if actor_id:
             await self.db.log_event("INFO", "lookup", actor_id, intel.get("entity_key", str(raw_input)), intel.get("full_name", ""))
 
@@ -365,12 +422,19 @@ class IntelligenceService:
         full_name = r.get("title") or " ".join(p for p in [r.get("first_name", ""), r.get("last_name", "")] if p).strip() or "Unknown"
 
         pfp_count = 0
+        shared_fid = None
+        dc_id = None
         if ctype == "private" and cid:
             ph = await self.bot_api.call("getUserProfilePhotos", {"user_id": cid, "limit": 1})
             if ph.get("ok"):
                 pfp_count = int(ph["result"].get("total_count", 0) or 0)
+                if ph["result"].get("photos"):
+                    shared_fid = ph["result"]["photos"][0][-1].get("file_id")
+                    dc_id = decode_bot_file_id_dc(shared_fid)
         elif r.get("photo"):
             pfp_count = 1
+            shared_fid = r["photo"].get("big_file_id") or r["photo"].get("small_file_id")
+            dc_id = decode_bot_file_id_dc(shared_fid)
 
         members = 0
         if ctype in ("group", "supergroup", "channel") and cid:
@@ -390,10 +454,11 @@ class IntelligenceService:
             "username": r.get("username"),
             "all_usernames": r.get("active_usernames") or ([r["username"]] if r.get("username") else []),
             "bio": r.get("bio") or r.get("description") or "",
-            "dc_id": None,
-            "datacenter": DC_REGIONS.get(None, "Bot API Only (Enable MTProto)"),
-            "region": DC_REGION_SHORT.get(None, "Requires MTProto"),
+            "dc_id": dc_id,
+            "datacenter": DC_REGIONS.get(dc_id, "Bot API Only"),
+            "region": DC_REGION_SHORT.get(dc_id, "Telegram CDN" if dc_id else "Limited"),
             "pfp_count": pfp_count,
+            "shared_photo_file_id": shared_fid,
             "members_count": members,
             "linked_chat_id": r.get("linked_chat_id"),
             "badges": ["Public" if r.get("username") else "Standard"],

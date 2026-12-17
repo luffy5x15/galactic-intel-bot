@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import io
+import struct
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -35,13 +37,57 @@ ACCENT_COLORS = {
 }
 
 
+def decode_bot_file_id_dc(file_id: str | None) -> int | None:
+    """Decode Datacenter ID (1..5) directly from a Telegram Bot API file_id."""
+    if not file_id:
+        return None
+    try:
+        pad = "=" * ((4 - len(file_id) % 4) % 4)
+        raw_bytes = base64.urlsafe_b64decode(file_id + pad)
+        out = bytearray()
+        i = 0
+        while i < len(raw_bytes):
+            b = raw_bytes[i]
+            if b == 0 and i + 1 < len(raw_bytes):
+                out.extend(b"\x00" * raw_bytes[i + 1])
+                i += 2
+            else:
+                out.append(b)
+                i += 1
+        if len(out) >= 8:
+            _, dc_id = struct.unpack_from("<ii", out, 0)
+            if 1 <= dc_id <= 10:
+                return dc_id
+    except Exception:
+        return None
+    return None
+
+
+def _format_delta_ago(ts: int | None) -> str:
+    if not ts:
+        return ""
+    sec = max(0, int(time.time() - ts))
+    if sec < 60:
+        return f"{sec}s ago"
+    mins = sec // 60
+    if mins < 60:
+        return f"{mins}m ago"
+    hrs, rem_m = divmod(mins, 60)
+    if hrs < 24:
+        return f"{hrs}h {rem_m}m ago" if rem_m else f"{hrs}h ago"
+    days = hrs // 24
+    return f"{days}d ago"
+
+
 def _status_text(status_obj: Any, is_bot: bool) -> str:
     if is_bot:
         return "🤖 Bot Account"
     name = type(status_obj).__name__ if status_obj else ""
+    if name == "UserStatusOffline":
+        ago = _format_delta_ago(getattr(status_obj, "was_online", None))
+        return f"⚫ Offline ({ago})" if ago else "⚫ Offline"
     mapping = {
-        "UserStatusOnline": "🟢 Online",
-        "UserStatusOffline": "⚫ Offline",
+        "UserStatusOnline": "🟢 Online Now",
         "UserStatusRecently": "🟡 Recently",
         "UserStatusLastWeek": "🟠 Within a week",
         "UserStatusLastMonth": "🔴 Within a month",
@@ -72,6 +118,8 @@ class MtprotoBridge:
         self.enabled = bool(api_id and api_hash and session_string)
         self._client: Client | None = None
         self._lock = asyncio.Lock()
+        self._warm_lock = asyncio.Lock()
+        self._last_warm_ts: float = 0.0
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     async def _ensure_client(self) -> Client | None:
@@ -96,6 +144,42 @@ class MtprotoBridge:
                 print(f"[MTProto] Connection failed: {e}")
                 self._client = None
                 return None
+
+    async def warmup(self, force: bool = False, limit: int = 200) -> int:
+        """Populate Pyrogram's in-memory peer cache (dialogs + contacts) so numeric IDs resolve fast."""
+        if not self.enabled:
+            return 0
+        now = time.time()
+        if not force and self._last_warm_ts and (now - self._last_warm_ts) < 180:
+            return 0
+        async with self._warm_lock:
+            if not force and self._last_warm_ts and (time.time() - self._last_warm_ts) < 180:
+                return 0
+            client = await self._ensure_client()
+            if not client:
+                return 0
+            count = 0
+            try:
+                async def _load_dlgs():
+                    n = 0
+                    async for _ in client.get_dialogs(limit=limit):
+                        n += 1
+                    return n
+
+                async def _load_contacts():
+                    cs = await client.get_contacts()
+                    return len(cs or [])
+
+                d_cnt, c_cnt = await asyncio.gather(_load_dlgs(), _load_contacts(), return_exceptions=True)
+                if isinstance(d_cnt, int):
+                    count += d_cnt
+                if isinstance(c_cnt, int):
+                    count += c_cnt
+                self._last_warm_ts = time.time()
+                print(f"[MTProto] Warmed peer cache ({d_cnt} dialogs, {c_cnt} contacts)")
+            except Exception as e:
+                print(f"[MTProto] Warmup error: {e}")
+            return count
 
     async def close(self) -> None:
         async with self._lock:
@@ -140,7 +224,15 @@ class MtprotoBridge:
             if isinstance(target, str) and target.strip().lstrip("-").isdigit():
                 lookup_arg = int(target.strip())
 
-            peer = await client.resolve_peer(lookup_arg)
+            try:
+                peer = await client.resolve_peer(lookup_arg)
+            except Exception as resolve_err:
+                if isinstance(lookup_arg, int) and ("PEER_ID_INVALID" in str(resolve_err) or "ID not found" in str(resolve_err)):
+                    await self.warmup(force=not bool(self._last_warm_ts), limit=250)
+                    peer = await client.resolve_peer(lookup_arg)
+                else:
+                    raise
+
             if isinstance(peer, (raw.types.InputPeerUser, raw.types.InputPeerSelf)):
                 result = await self._inspect_user(client, peer)
             elif isinstance(peer, raw.types.InputPeerChannel):
@@ -162,7 +254,18 @@ class MtprotoBridge:
             return None
 
     async def _inspect_user(self, client: Client, peer: Any) -> dict[str, Any]:
-        full = await client.invoke(raw.functions.users.GetFullUser(id=peer))
+        input_user = (
+            raw.types.InputUser(user_id=peer.user_id, access_hash=peer.access_hash)
+            if isinstance(peer, raw.types.InputPeerUser)
+            else raw.types.InputUserSelf()
+        )
+        full, photos_res = await asyncio.gather(
+            client.invoke(raw.functions.users.GetFullUser(id=peer)),
+            client.invoke(raw.functions.photos.GetUserPhotos(user_id=input_user, offset=0, max_id=0, limit=1)),
+            return_exceptions=True,
+        )
+        if isinstance(full, Exception):
+            raise full
         u = full.users[0]
         fu = full.full_user
         is_bot = bool(getattr(u, "bot", False))
@@ -171,10 +274,18 @@ class MtprotoBridge:
 
         photo = getattr(u, "photo", None)
         dc_id = getattr(photo, "dc_id", None) if photo else None
-        try:
-            pfp_count = await client.get_chat_photos_count(u.id)
-        except Exception:
-            pfp_count = 1 if photo else 0
+        if not dc_id:
+            for alt_p in (getattr(fu, "profile_photo", None), getattr(fu, "fallback_photo", None), getattr(fu, "personal_photo", None)):
+                if alt_p and getattr(alt_p, "dc_id", None):
+                    dc_id = alt_p.dc_id
+                    break
+
+        if not isinstance(photos_res, Exception):
+            pfp_count = getattr(photos_res, "count", None)
+            if pfp_count is None:
+                pfp_count = len(getattr(photos_res, "photos", []) or [])
+        else:
+            pfp_count = 1 if dc_id else 0
 
         # Personal channel resolution from embedded chats list
         personal_ch = None
@@ -192,6 +303,12 @@ class MtprotoBridge:
         color_obj = getattr(u, "color", None)
         accent = ACCENT_COLORS.get(getattr(color_obj, "color", -1), None) if color_obj else None
 
+        bday_obj = getattr(fu, "birthday", None)
+        birthday_str = ""
+        if bday_obj and getattr(bday_obj, "day", None) and getattr(bday_obj, "month", None):
+            yr = getattr(bday_obj, "year", None)
+            birthday_str = f"{bday_obj.day:02d}/{bday_obj.month:02d}" + (f"/{yr}" if yr else "")
+
         privacy_flags = []
         if getattr(fu, "private_forward_name", None):
             privacy_flags.append("Private Forwards")
@@ -202,7 +319,7 @@ class MtprotoBridge:
         if getattr(fu, "contact_require_premium", False):
             privacy_flags.append("Premium DM Only")
         if getattr(u, "stories_hidden", False) or getattr(u, "stories_unavailable", False):
-            privacy_flags.append("No/Hidden Stories")
+            privacy_flags.append("Hidden Stories")
 
         bot_features = []
         if is_bot:
@@ -214,6 +331,10 @@ class MtprotoBridge:
                 bot_features.append("Main Mini App")
             if getattr(u, "bot_business", False):
                 bot_features.append("Business")
+            if getattr(fu, "starref_program", None):
+                permille = getattr(fu.starref_program, "commission_permille", 0)
+                if permille:
+                    bot_features.append(f"Affiliate {permille / 10:.1f}%")
 
         badges = []
         if getattr(u, "verified", False):
@@ -222,12 +343,19 @@ class MtprotoBridge:
             badges.append("Premium")
         if getattr(u, "support", False):
             badges.append("Telegram Support")
+        if getattr(u, "mutual_contact", False):
+            badges.append("Mutual Contact")
+        elif getattr(u, "contact", False):
+            badges.append("Saved Contact")
+        if getattr(u, "bot_business", False):
+            badges.append("Business Bot")
         if is_bot:
             badges.append("Bot")
         if getattr(u, "deleted", False):
             badges.append("Deleted Account")
 
         full_name = " ".join(p for p in [getattr(u, "first_name", ""), getattr(u, "last_name", "")] if p).strip()
+        bot_verif = getattr(fu, "bot_verification", None)
 
         return {
             "source": "Bot API + MTProto",
@@ -242,8 +370,8 @@ class MtprotoBridge:
             "phone_number": f"+{u.phone}" if getattr(u, "phone", None) else "",
             "bio": getattr(fu, "about", "") or "",
             "dc_id": dc_id,
-            "datacenter": DC_REGIONS.get(dc_id, "Unknown / No PFP"),
-            "region": DC_REGION_SHORT.get(dc_id, "Unknown"),
+            "datacenter": DC_REGIONS.get(dc_id, "Hidden / No PFP"),
+            "region": DC_REGION_SHORT.get(dc_id, "Hidden / No PFP"),
             "last_seen": _status_text(getattr(u, "status", None), is_bot),
             "lang_code": getattr(u, "lang_code", None),
             "pfp_count": pfp_count,
@@ -257,6 +385,7 @@ class MtprotoBridge:
             "is_deleted": bool(getattr(u, "deleted", False)),
             "is_bot": is_bot,
             "accent_color": accent,
+            "birthday": birthday_str,
             "common_chats_count": int(getattr(fu, "common_chats_count", 0) or 0),
             "stargifts_count": int(getattr(fu, "stargifts_count", 0) or 0),
             "personal_channel": personal_ch,
@@ -267,7 +396,8 @@ class MtprotoBridge:
             "bot_features": bot_features,
             "bot_inline_placeholder": getattr(u, "bot_inline_placeholder", None),
             "bot_active_users": getattr(u, "bot_active_users", None),
-            "send_paid_stars": getattr(fu, "send_paid_messages_stars", None),
+            "bot_verif_desc": getattr(bot_verif, "description", None) if bot_verif else None,
+            "send_paid_stars": getattr(fu, "send_paid_messages_stars", None) or getattr(u, "send_paid_messages_stars", None),
         }
 
     async def _inspect_channel(self, client: Client, peer: Any) -> dict[str, Any]:
@@ -283,11 +413,19 @@ class MtprotoBridge:
 
         etype = "channel" if is_broadcast else ("forum" if is_forum else "supergroup")
         photo = getattr(ch, "photo", None)
-        dc_id = getattr(photo, "dc_id", None) if photo else getattr(fc, "stats_dc", None)
-        try:
-            pfp_count = await client.get_chat_photos_count(chat_id)
-        except Exception:
-            pfp_count = 1 if photo else 0
+        chat_photo = getattr(fc, "chat_photo", None)
+        dc_id = getattr(photo, "dc_id", None) or getattr(chat_photo, "dc_id", None) or getattr(fc, "stats_dc", None)
+        has_real_photo = bool(
+            (photo and type(photo).__name__ != "ChatPhotoEmpty")
+            or (chat_photo and type(chat_photo).__name__ != "PhotoEmpty")
+        )
+        if has_real_photo:
+            try:
+                pfp_count = await client.get_chat_photos_count(chat_id)
+            except Exception:
+                pfp_count = 1
+        else:
+            pfp_count = 0
 
         cdate = getattr(ch, "date", None)
         created_iso = datetime.fromtimestamp(cdate, tz=timezone.utc).strftime("%d %b %Y, %I:%M %p UTC") if cdate else None
@@ -295,7 +433,9 @@ class MtprotoBridge:
         color_obj = getattr(ch, "color", None)
         accent = ACCENT_COLORS.get(getattr(color_obj, "color", -1), None) if color_obj else None
         sset = getattr(fc, "stickerset", None)
+        eset = getattr(fc, "emojiset", None)
         linked_id = getattr(fc, "linked_chat_id", None)
+        loc_obj = getattr(fc, "location", None)
 
         flags = []
         if is_giga:
@@ -310,6 +450,10 @@ class MtprotoBridge:
             flags.append("Aggressive Anti-Spam")
         if getattr(fc, "paid_media_allowed", False):
             flags.append("Paid Media")
+        if getattr(ch, "autotranslation", False):
+            flags.append("Auto-Translate")
+        if getattr(ch, "call_active", False):
+            flags.append("Live Voice Chat")
         if getattr(ch, "slowmode_enabled", False):
             flags.append(f"Slowmode {getattr(fc, 'slowmode_seconds', 0)}s")
 
@@ -318,6 +462,8 @@ class MtprotoBridge:
             badges.append("Verified")
         if getattr(ch, "level", 0):
             badges.append(f"Boost Lvl {ch.level}")
+        if is_forum:
+            badges.append("Forum Topics")
 
         return {
             "source": "Bot API + MTProto",
@@ -342,6 +488,11 @@ class MtprotoBridge:
             "pfp_count": pfp_count,
             "linked_chat_id": int(f"-100{linked_id}") if linked_id else None,
             "stickerset": getattr(sset, "short_name", None) if sset else None,
+            "emojiset": getattr(eset, "short_name", None) if eset else None,
+            "chat_location": getattr(loc_obj, "address", None) if loc_obj else None,
+            "stargifts_count": int(getattr(fc, "stargifts_count", 0) or 0),
+            "requests_pending": int(getattr(fc, "requests_pending", 0) or 0),
+            "send_paid_stars": getattr(ch, "send_paid_messages_stars", None),
             "accent_color": accent,
             "boosts_applied": int(getattr(fc, "boosts_applied", 0) or 0),
             "badges": badges or ["Public" if primary_un else "Private"],

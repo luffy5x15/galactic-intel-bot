@@ -114,6 +114,28 @@ class BotApiClient:
         resp = await self._client.post(f"{self.base_url}/sendPhoto", data=data, files=files)
         return resp.json()
 
+    async def send_document_bytes(
+        self,
+        chat_id: int | str,
+        doc_bytes: bytes,
+        filename: str,
+        caption: str = "",
+        mime_type: str = "text/vcard",
+        reply_to_message_id: int | None = None,
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = {"chat_id": str(chat_id)}
+        if caption:
+            data["caption"] = caption
+            data["parse_mode"] = "HTML"
+        if reply_to_message_id:
+            data["reply_parameters"] = json.dumps({"message_id": reply_to_message_id, "allow_sending_without_reply": True})
+        files = {"document": (filename, doc_bytes, mime_type)}
+        resp = await self._client.post(f"{self.base_url}/sendDocument", data=data, files=files)
+        try:
+            return resp.json()
+        except Exception:
+            return {"ok": False, "error_code": resp.status_code, "description": resp.text[:300]}
+
     async def send_animation(
         self,
         chat_id: int | str,

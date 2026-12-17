@@ -1,3 +1,4 @@
+import asyncio
 import time
 from pathlib import Path
 from typing import Any
@@ -5,8 +6,8 @@ from typing import Any
 from app.bot_api import BotApiClient
 from app.config import Settings
 from app.db import Database
-from app.intel import IntelligenceService, lookup_phone_meta
-from app.mtproto import MtprotoBridge
+from app.intel import IntelligenceService, build_entity_vcard, lookup_phone_meta
+from app.mtproto import DC_REGIONS, DC_REGION_SHORT, MtprotoBridge, decode_bot_file_id_dc
 from app.renderers import (
     _esc,
     build_intel_inline_markup,
@@ -127,23 +128,75 @@ class BotRouter:
             else None
         )
 
-        # 1. ReplyKeyboard Picker responses
+        # 1. ReplyKeyboard Picker responses (extract full SharedUser/ChatShared hint + photo DC!)
         if "users_shared" in msg:
             us = msg["users_shared"]
+            req_id = us.get("request_id")
+            is_bot_pick = req_id == 2
             picked = us.get("users") or [{"user_id": i} for i in (us.get("user_ids") or [])]
             for item in picked[:3]:
                 tid = item.get("user_id")
-                if tid:
-                    res = await self.intel.lookup(tid, actor_id=uid)
-                    await self.db.touch_user(uid, inc_lookup=True)
-                    await self._send_intel_card(chat_id, res, reply_to_id=msg_id, is_group=not is_private)
+                if not tid:
+                    continue
+                fname = " ".join(p for p in [item.get("first_name", ""), item.get("last_name", "")] if p).strip()
+                un = (item.get("username") or "").lstrip("@")
+                photos = item.get("photo") or []
+                best_fid = photos[-1].get("file_id") if photos else None
+                dc_dec = decode_bot_file_id_dc(best_fid)
+                hint = {
+                    "source": "Telegram Shared Picker",
+                    "entity_type": "bot" if is_bot_pick else "user",
+                    "entity_id": tid,
+                    "peer_id": tid,
+                    "title": fname or (f"@{un}" if un else f"User {tid}"),
+                    "full_name": fname or (f"@{un}" if un else f"User {tid}"),
+                    "first_name": item.get("first_name", ""),
+                    "last_name": item.get("last_name", ""),
+                    "username": un or None,
+                    "all_usernames": [un] if un else [],
+                    "dc_id": dc_dec,
+                    "datacenter": DC_REGIONS.get(dc_dec, "Shared Picker (Limited Privacy)"),
+                    "region": DC_REGION_SHORT.get(dc_dec, "Telegram CDN" if dc_dec else "Private"),
+                    "pfp_count": 1 if best_fid else 0,
+                    "shared_photo_file_id": best_fid,
+                    "badges": ["Bot" if is_bot_pick else "Shared User"] + (["Public"] if un else ["Private ID"]),
+                    "is_bot": is_bot_pick,
+                }
+                lookup_q: str | int = un if un else tid
+                res = await self.intel.lookup(lookup_q, actor_id=uid, fallback_hint=hint)
+                await self.db.touch_user(uid, inc_lookup=True)
+                await self._send_intel_card(chat_id, res, reply_to_id=msg_id, is_group=not is_private)
             return
 
         if "chat_shared" in msg:
             cs = msg["chat_shared"]
             cid = cs.get("chat_id")
             if cid:
-                res = await self.intel.lookup(cid, actor_id=uid)
+                req_id = cs.get("request_id")
+                etype = "channel" if req_id == 4 else "group"
+                un = (cs.get("username") or "").lstrip("@")
+                title = cs.get("title") or (f"@{un}" if un else f"Chat {cid}")
+                photos = cs.get("photo") or []
+                best_fid = photos[-1].get("file_id") if photos else None
+                dc_dec = decode_bot_file_id_dc(best_fid)
+                hint = {
+                    "source": "Telegram Shared Chat Picker",
+                    "entity_type": etype,
+                    "entity_id": cid,
+                    "peer_id": abs(int(str(cid).replace("-100", ""))),
+                    "title": title,
+                    "full_name": title,
+                    "username": un or None,
+                    "all_usernames": [un] if un else [],
+                    "dc_id": dc_dec,
+                    "datacenter": DC_REGIONS.get(dc_dec, "Shared Chat Picker"),
+                    "region": DC_REGION_SHORT.get(dc_dec, "Telegram CDN" if dc_dec else "Private"),
+                    "pfp_count": 1 if best_fid else 0,
+                    "shared_photo_file_id": best_fid,
+                    "badges": ["Channel" if etype == "channel" else "Group"] + (["Public"] if un else ["Private Chat"]),
+                }
+                lookup_q = un if un else cid
+                res = await self.intel.lookup(lookup_q, actor_id=uid, fallback_hint=hint)
                 await self.db.touch_user(uid, inc_lookup=True)
                 await self._send_intel_card(chat_id, res, reply_to_id=msg_id, is_group=not is_private)
             return
@@ -235,6 +288,47 @@ class BotRouter:
             await self._handle_settings_cmd(chat_id, uid, msg_id)
             return
 
+        if cmd_lower in ("/ping", "/speed"):
+            t_p = time.perf_counter()
+            stats = await self.db.get_stats()
+            db_ms = max(1, round((time.perf_counter() - t_p) * 1000))
+            warm_age = (
+                f"{int(time.time() - self.mtproto._last_warm_ts)}s ago"
+                if self.mtproto._last_warm_ts
+                else "Pending"
+            )
+            rich = (
+                f"<h3>⚡ Galactic Telemetry &amp; Speed</h3>"
+                f"<table bordered striped compact>"
+                f"<tr><th>Subsystem</th><th>Status</th></tr>"
+                f"<tr><td>🚀 Engine</td><td><b>FastAPI + Bot API 10.5 Rich HTML</b></td></tr>"
+                f"<tr><td>🔌 MTProto Bridge</td><td>{'🟢 Active' if self.mtproto.enabled else '⚪ Disabled'} (Warm: {warm_age})</td></tr>"
+                f"<tr><td>🗄️ Database</td><td>{'🐘 Postgres' if self.db.is_pg else '📦 SQLite'} · <code>{db_ms} ms</code></td></tr>"
+                f"<tr><td>🧠 Memory Cache</td><td><code>{len(self.mtproto._cache)}</code> hot peers</td></tr>"
+                f"<tr><td>📊 Tracked Archive</td><td><code>{stats.get('entity_snapshots', 0)}</code> snapshots · <code>{stats.get('entity_history', 0)}</code> changes</td></tr>"
+                f"</table>"
+                f"<footer>🌌 @{_esc(self.bot_username)} · High-Speed Node</footer>"
+            )
+            fb = f"⚡ <b>Pong!</b> DB: <code>{db_ms} ms</code> · Hot Peers: <code>{len(self.mtproto._cache)}</code> · Snapshots: <code>{stats.get('entity_snapshots', 0)}</code>"
+            await self.bot_api.send_rich_message(chat_id, rich, fb, reply_to_message_id=msg_id, message_thread_id=thread_id, ephemeral_params=ephemeral_group)
+            return
+
+        if cmd_lower == "/vcard":
+            target, hint = self._extract_reply_target_and_hint(msg)
+            target_q = rest or target or str(uid)
+            res = await self.intel.lookup(target_q, actor_id=uid, fallback_hint=hint)
+            if not res.get("ok"):
+                await self.bot_api.send_message(chat_id, f"⚠️ {_esc(res.get('error'))}", reply_to_message_id=msg_id)
+                return
+            vcf = build_entity_vcard(res["intel"]).encode("utf-8")
+            eid = res["intel"].get("entity_id") or "contact"
+            await self.bot_api.send_document_bytes(
+                chat_id, vcf, f"galactic_{eid}.vcf",
+                caption=f"📇 <b>vCard Export</b> — {_esc(res['intel'].get('full_name'))}",
+                reply_to_message_id=msg_id,
+            )
+            return
+
         if cmd_lower == "/compare":
             parts = rest.split()
             if len(parts) < 2:
@@ -249,8 +343,9 @@ class BotRouter:
             return
 
         if cmd_lower == "/history":
-            target = rest or self._extract_reply_target(msg) or str(uid)
-            res = await self.intel.lookup(target, actor_id=uid)
+            rep_t, hint = self._extract_reply_target_and_hint(msg)
+            target = rest or rep_t or str(uid)
+            res = await self.intel.lookup(target, actor_id=uid, fallback_hint=hint)
             if not res.get("ok"):
                 await self.bot_api.send_message(chat_id, f"⚠️ {_esc(res.get('error'))}", reply_to_message_id=msg_id)
                 return
@@ -260,8 +355,9 @@ class BotRouter:
             return
 
         if cmd_lower == "/risk":
-            target = rest or self._extract_reply_target(msg) or str(uid)
-            res = await self.intel.lookup(target, actor_id=uid)
+            rep_t, hint = self._extract_reply_target_and_hint(msg)
+            target = rest or rep_t or str(uid)
+            res = await self.intel.lookup(target, actor_id=uid, fallback_hint=hint)
             if not res.get("ok"):
                 await self.bot_api.send_message(chat_id, f"⚠️ {_esc(res.get('error'))}", reply_to_message_id=msg_id)
                 return
@@ -270,14 +366,18 @@ class BotRouter:
             return
 
         if cmd_lower == "/pfp":
-            target = rest or self._extract_reply_target(msg) or str(uid)
+            rep_t, _ = self._extract_reply_target_and_hint(msg)
+            target = rest or rep_t or str(uid)
             await self._deliver_pfps(chat_id, target, msg_id)
             return
 
         if cmd_lower == "/info":
-            target = rest or self._extract_reply_target(msg) or str(uid)
+            rep_t, hint = self._extract_reply_target_and_hint(msg)
+            target = rest or rep_t or str(uid)
+            if not rest and not rep_t:
+                hint = self._hint_from_tg_user(sender)
             await self.db.touch_user(uid, inc_lookup=True)
-            res = await self.intel.lookup(target, actor_id=uid)
+            res = await self.intel.lookup(target, actor_id=uid, fallback_hint=hint)
             await self._send_intel_card(chat_id, res, reply_to_id=msg_id, thread_id=thread_id, ephemeral_params=ephemeral_group, is_group=not is_private)
             return
 
@@ -285,39 +385,78 @@ class BotRouter:
         if is_private:
             if "my intel" in text.lower():
                 await self.db.touch_user(uid, inc_lookup=True)
-                res = await self.intel.lookup(uid, actor_id=uid)
+                res = await self.intel.lookup(uid, actor_id=uid, fallback_hint=self._hint_from_tg_user(sender))
                 await self._send_intel_card(chat_id, res, reply_to_id=msg_id, is_group=False)
                 return
             await self.db.touch_user(uid, inc_lookup=True)
             res = await self.intel.lookup(text, actor_id=uid)
             await self._send_intel_card(chat_id, res, reply_to_id=msg_id, is_group=False)
 
-    def _extract_reply_target(self, msg: dict[str, Any]) -> str | None:
+    def _hint_from_tg_user(self, u: dict[str, Any]) -> dict[str, Any]:
+        uid = u.get("id")
+        is_bot = bool(u.get("is_bot"))
+        fname = " ".join(p for p in [u.get("first_name", ""), u.get("last_name", "")] if p).strip()
+        un = (u.get("username") or "").lstrip("@")
+        badges = []
+        if u.get("is_premium"):
+            badges.append("Premium")
+        if is_bot:
+            badges.append("Bot")
+        return {
+            "source": "Telegram Message Context",
+            "entity_type": "bot" if is_bot else "user",
+            "entity_id": uid,
+            "peer_id": uid,
+            "title": fname or f"User {uid}",
+            "full_name": fname or f"User {uid}",
+            "first_name": u.get("first_name", ""),
+            "last_name": u.get("last_name", ""),
+            "username": un or None,
+            "all_usernames": [un] if un else [],
+            "lang_code": u.get("language_code"),
+            "is_premium": bool(u.get("is_premium")),
+            "is_bot": is_bot,
+            "badges": badges or ["User"],
+            "datacenter": "Telegram Context",
+            "region": "Unknown",
+            "pfp_count": 0,
+        }
+
+    def _extract_reply_target_and_hint(self, msg: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
         rep = msg.get("reply_to_message")
         if not rep:
-            return None
+            return None, None
         fo = rep.get("forward_origin") or {}
         if fo.get("sender_user"):
-            return str(fo["sender_user"]["id"])
+            su = fo["sender_user"]
+            return str(su.get("username") or su["id"]), self._hint_from_tg_user(su)
         if fo.get("chat"):
-            return str(fo["chat"]["id"])
+            ch = fo["chat"]
+            return str(ch.get("username") or ch["id"]), {"entity_type": ch.get("type", "group"), "entity_id": ch["id"], "full_name": ch.get("title", "Chat"), "title": ch.get("title", "Chat"), "username": ch.get("username")}
         if fo.get("sender_chat"):
-            return str(fo["sender_chat"]["id"])
+            sc = fo["sender_chat"]
+            return str(sc.get("username") or sc["id"]), {"entity_type": sc.get("type", "channel"), "entity_id": sc["id"], "full_name": sc.get("title", "Channel"), "title": sc.get("title", "Channel"), "username": sc.get("username")}
         if rep.get("sender_chat"):
-            return str(rep["sender_chat"]["id"])
+            sc = rep["sender_chat"]
+            return str(sc.get("username") or sc["id"]), {"entity_type": sc.get("type", "channel"), "entity_id": sc["id"], "full_name": sc.get("title", "Chat"), "title": sc.get("title", "Chat"), "username": sc.get("username")}
         if rep.get("from"):
-            return str(rep["from"]["id"])
-        return None
+            fu = rep["from"]
+            return str(fu.get("username") or fu["id"]), self._hint_from_tg_user(fu)
+        return None, None
 
     async def _handle_forward_origin(self, chat_id: int, msg_id: int, actor_id: int, fo: dict[str, Any]) -> None:
         ftype = fo.get("type")
         if ftype == "user" and fo.get("sender_user"):
-            res = await self.intel.lookup(fo["sender_user"]["id"], actor_id=actor_id)
+            su = fo["sender_user"]
+            t_q = su.get("username") or su["id"]
+            res = await self.intel.lookup(t_q, actor_id=actor_id, fallback_hint=self._hint_from_tg_user(su))
             await self._send_intel_card(chat_id, res, reply_to_id=msg_id)
         elif ftype in ("chat", "channel"):
             ch = fo.get("chat") or fo.get("sender_chat") or {}
             if ch.get("id"):
-                res = await self.intel.lookup(ch["id"], actor_id=actor_id)
+                t_q = ch.get("username") or ch["id"]
+                hint = {"entity_type": ch.get("type", ftype), "entity_id": ch["id"], "full_name": ch.get("title", "Channel"), "title": ch.get("title", "Channel"), "username": ch.get("username")}
+                res = await self.intel.lookup(t_q, actor_id=actor_id, fallback_hint=hint)
                 await self._send_intel_card(chat_id, res, reply_to_id=msg_id)
         elif ftype == "hidden_user":
             name = fo.get("sender_user_name", "Hidden User")
@@ -404,7 +543,7 @@ class BotRouter:
             f"<tr><td>🎯 Colored Picker</td><td>User, Bot, Group, Forum, Channel, Contact or Location</td></tr>"
             f"<tr><td>⚡ Live Dossier</td><td>Datacenter, Creation Age, Star Gifts, Common Chats, Bio</td></tr>"
             f"<tr><td>🕰️ Change Radar</td><td><code>/history</code> tracks Name, @Username &amp; Bio edits</td></tr>"
-            f"<tr><td>⚖️ Compare &amp; Risk</td><td><code>/compare @a @b</code> · <code>/risk</code> · <code>/pfp</code></td></tr>"
+            f"<tr><td>⚖️ Compare &amp; Risk</td><td><code>/compare @a @b</code> · <code>/risk</code> · <code>/pfp</code> · <code>/vcard</code></td></tr>"
             f"</table>"
             f"<footer>🌌 @{_esc(self.bot_username)} · Hybrid Intelligence Engine</footer>"
         )
@@ -433,6 +572,8 @@ class BotRouter:
             f"<tr><td><code>/history [target]</code></td><td>Name, @Username &amp; Bio Change Log</td></tr>"
             f"<tr><td><code>/risk [target]</code></td><td>Trust &amp; Risk Score (0–100) Radar</td></tr>"
             f"<tr><td><code>/pfp [target]</code></td><td>Download Multi-PFP HD Gallery</td></tr>"
+            f"<tr><td><code>/vcard [target]</code></td><td>Export Downloadable .vcf Contact Card</td></tr>"
+            f"<tr><td><code>/ping</code></td><td>Live Bot, MTProto &amp; DB Latency Check</td></tr>"
             f"</table>"
             f"<p>Inline Mode: Type <code>@{_esc(self.bot_username)} @username</code> in any chat!</p>"
         )
@@ -513,6 +654,18 @@ class BotRouter:
                     photos = [(downloaded[0], "pfp_1.jpg")]
 
         if not photos:
+            # Shared Picker photo file_id fallback from saved snapshot
+            snap = await self.db.get_snapshot(
+                entity_id=target_arg if isinstance(target_arg, int) else None,
+                username=str(target_arg) if isinstance(target_arg, str) else "",
+            )
+            shared_fid = (snap or {}).get("shared_photo_file_id")
+            if shared_fid:
+                downloaded = await self.bot_api.download_file_by_id(shared_fid)
+                if downloaded:
+                    photos = [(downloaded[0], "pfp_1.jpg")]
+
+        if not photos:
             await self.bot_api.send_message(chat_id, "⬜ No downloadable profile photos found (private or empty).", reply_to_message_id=reply_to_id)
             return
 
@@ -558,6 +711,14 @@ class BotRouter:
         elif action == "ref" and len(parts) == 3:
             res = await self.intel.lookup(parts[2], actor_id=uid, force_refresh=True)
             await self._send_intel_card(chat_id, res, reply_to_id=msg.get("message_id"), is_group=is_group)
+        elif action == "vcf" and len(parts) == 3:
+            eid_arg = parts[2]
+            snap = await self.db.get_snapshot(entity_id=int(eid_arg) if eid_arg.lstrip("-").isdigit() else None)
+            if snap:
+                vcf = build_entity_vcard(snap).encode("utf-8")
+                await self.bot_api.send_document_bytes(chat_id, vcf, f"galactic_{eid_arg}.vcf", caption=f"📇 <b>vCard</b> — {_esc(snap.get('full_name'))}")
+            else:
+                await self.bot_api.send_message(chat_id, "⚠️ Run a lookup first before exporting vCard.")
 
     async def _on_inline(self, iq: dict[str, Any]) -> None:
         iq_id = iq.get("id")
@@ -570,8 +731,30 @@ class BotRouter:
             await self.bot_api.call("answerInlineQuery", {"inline_query_id": iq_id, "results": [], "cache_time": 10})
             return
 
-        target = raw_q if raw_q and raw_q.lower() != "/info" else str(uid)
-        res = await self.intel.lookup(target, actor_id=uid)
+        # Inline compare mode: `@GalacticIntel_bot compare @a @b`
+        if raw_q.lower().startswith("compare "):
+            parts = raw_q.split()[1:]
+            if len(parts) >= 2:
+                cmp_res = await self.intel.compare(parts[0], parts[1], actor_id=uid)
+                if cmp_res.get("ok"):
+                    _, fb = render_compare_rich_html(cmp_res, self.bot_username)
+                    await self.bot_api.call("answerInlineQuery", {
+                        "inline_query_id": iq_id,
+                        "results": [{
+                            "type": "article",
+                            "id": f"cmp2_{int(time.time())}",
+                            "title": f"⚖️ Compare {cmp_res['a']['full_name']} vs {cmp_res['b']['full_name']}",
+                            "description": f"Safer: {cmp_res['summary']['safer']} · {cmp_res['summary']['age_diff']}",
+                            "input_message_content": {"message_text": fb, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}},
+                        }],
+                        "cache_time": 15,
+                        "is_personal": True,
+                    })
+                    return
+
+        target = raw_q if raw_q and raw_q.lower() not in ("/info", "me") else str(uid)
+        hint = self._hint_from_tg_user(sender) if target == str(uid) else None
+        res = await self.intel.lookup(target, actor_id=uid, fallback_hint=hint)
         if not res.get("ok"):
             err_msg = f"⚠️ <b>Not Found:</b> <code>{_esc(target)}</code>\n<i>{_esc(res.get('error'))}</i>"
             results = [{
@@ -586,6 +769,7 @@ class BotRouter:
             markup = build_intel_inline_markup(data, public_url="", include_actions=True)
             full_html = render_intel_fallback_html(data, self.bot_username)
             compact_html = render_intel_compact_html(data, self.bot_username)
+            _, risk_html = render_risk_rich_html(data, self.bot_username)
             title = data.get("full_name") or data.get("title") or target
             eid_label = data.get("entity_id") or data.get("phone_number") or ""
             dc_label = data.get("datacenter") or "Telegram"
@@ -594,7 +778,7 @@ class BotRouter:
                     "type": "article",
                     "id": f"full_{eid_label}_{int(time.time())}",
                     "title": f"🪪 Full Dossier — {title}",
-                    "description": f"ID: {eid_label} · {dc_label} · Trust {data['risk']['score']}/100",
+                    "description": f"ID: {eid_label} · {dc_label} · Trust {data['risk']['score']}/100 ({data.get('latency_ms', 0)}ms)",
                     "input_message_content": {"message_text": full_html, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}},
                     "reply_markup": markup,
                 },
@@ -604,6 +788,14 @@ class BotRouter:
                     "title": f"🆔 Compact Card — {title}",
                     "description": f"Compact ID, Username, DC & Trust Score",
                     "input_message_content": {"message_text": compact_html, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}},
+                    "reply_markup": markup,
+                },
+                {
+                    "type": "article",
+                    "id": f"rsk_{eid_label}_{int(time.time())}",
+                    "title": f"🛡️ Risk Radar — {title} ({data['risk']['score']}/100)",
+                    "description": f"Trust & Security Breakdown ({data['risk']['label']})",
+                    "input_message_content": {"message_text": risk_html, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}},
                     "reply_markup": markup,
                 },
             ]

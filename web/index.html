@@ -446,12 +446,14 @@
     }
 
     function renderDossier(d, hist) {
+      window._lastIntel = d;
       const eid = d.entity_id;
       const risk = d.risk || { score: 60, label: "Clean", emoji: "✅", signals: [] };
       const pfpTarget = encodeURIComponent(d.username || eid || "");
       const pfpUrl = d.pfp_count > 0 && pfpTarget ? `/api/intel/pfp/${pfpTarget}?init_data=${encodeURIComponent(getInitData())}` : "";
       const riskCls = risk.score >= 70 ? "green" : (risk.score >= 45 ? "amber" : "red");
       const un = d.all_usernames?.length ? d.all_usernames.map(u => "@" + esc(u)).join(", ") : "None";
+      const speedBadge = d.latency_ms !== undefined ? `<span class="badge">⚡ ${esc(d.latency_ms)}ms</span>` : "";
 
       let histHtml = "";
       if (hist.length) {
@@ -470,7 +472,10 @@
               <div class="chip-row" style="margin-top:6px;">
                 <span class="badge ${riskCls}">${esc(risk.emoji)} Trust ${risk.score}/100</span>
                 <span class="badge">${esc(d.entity_type)}</span>
-                ${eid ? `<button class="btn ghost sm" onclick="copyVal('${esc(eid)}')">📋 Copy ID</button>` : ""}
+                ${speedBadge}
+                ${eid ? `<button class="btn ghost sm" onclick="copyVal('${esc(eid)}')">📋 ID</button>` : ""}
+                <button class="btn ghost sm" onclick="exportLast('json')">JSON</button>
+                <button class="btn ghost sm" onclick="exportLast('vcf')">vCard</button>
                 <button class="btn ghost sm" onclick="runLookup(true)">🔄</button>
               </div>
               <div class="trust-bar-wrap"><div class="trust-bar-fill" style="width:${Math.max(4, Math.min(100, Number(risk.score || 0)))}%; background:${riskCls === "green" ? "var(--green)" : (riskCls === "amber" ? "var(--amber)" : "var(--red)")};"></div></div>
@@ -481,6 +486,8 @@
             <tr><th>Created</th><td>${esc(d.created_str || "N/A")} (${esc(d.age_str || "?")})</td></tr>
             <tr><th>Data Source</th><td>${esc(d.source || "Hybrid")}</td></tr>
             ${d.last_seen ? `<tr><th>Last Seen</th><td>${esc(d.last_seen)}</td></tr>` : ""}
+            ${d.birthday ? `<tr><th>Birthday</th><td class="mono">${esc(d.birthday)}</td></tr>` : ""}
+            ${d.bot_active_users ? `<tr><th>Monthly Users</th><td class="mono">${Number(d.bot_active_users).toLocaleString()}</td></tr>` : ""}
             ${d.members_count ? `<tr><th>Members</th><td class="mono">${Number(d.members_count).toLocaleString()}${d.online_count ? ` (${d.online_count} online)` : ""}</td></tr>` : ""}
             ${d.stargifts_count ? `<tr><th>Star Gifts</th><td>${esc(d.stargifts_count)}</td></tr>` : ""}
             ${d.common_chats_count !== undefined ? `<tr><th>Common Chats</th><td>${esc(d.common_chats_count)}</td></tr>` : ""}
@@ -493,6 +500,22 @@
         </div>
         ${histHtml}
       `;
+    }
+
+    function exportLast(fmt) {
+      const d = window._lastIntel;
+      if (!d) return;
+      if (fmt === "json") return copyVal(JSON.stringify(d, null, 2));
+      const vcf = [
+        "BEGIN:VCARD",
+        "VERSION:3.0",
+        "FN:" + (d.full_name || d.title || "Telegram Peer"),
+        d.phone_number ? "TEL;TYPE=CELL:" + d.phone_number : "",
+        d.username ? "URL:https://t.me/" + String(d.username).replace(/^@/, "") : "",
+        "NOTE:ID=" + (d.entity_id || "") + " | DC=" + (d.datacenter || ""),
+        "END:VCARD"
+      ].filter(Boolean).join("\n");
+      copyVal(vcf);
     }
 
     async function runCompare() {

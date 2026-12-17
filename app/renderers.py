@@ -113,11 +113,12 @@ def build_intel_inline_markup(intel: dict[str, Any], public_url: str = "", inclu
         rows.append(row2)
 
         row3: list[dict[str, Any]] = [
-            {"text": "🔄 Refresh", "callback_data": f"ref:{etype}:{eid}"[:64]}
+            {"text": "🔄 Refresh", "callback_data": f"ref:{etype}:{eid}"[:64]},
+            {"text": "📇 vCard", "callback_data": f"vcf:{etype}:{eid}"[:64], "style": "success"},
         ]
         if public_url:
             target_q = username or str(eid)
-            row3.append({"text": "🌌 Studio View", "web_app": {"url": f"{public_url}?q={target_q}"}, "style": "success"})
+            row3.append({"text": "🌌 Studio View", "web_app": {"url": f"{public_url}?q={target_q}"}})
         rows.append(row3)
 
     return {"inline_keyboard": rows}
@@ -144,10 +145,12 @@ def render_intel_rich_html(
         "contact": "📇 Contact Intelligence",
     }
     risk = intel.get("risk") or {"score": 60, "label": "Clean", "emoji": "✅"}
+    speed_ms = intel.get("latency_ms")
+    speed_str = f" · ⚡ <code>{speed_ms} ms</code>" if speed_ms is not None else ""
     header = f"<h3>🌌 Galactic Intel · {_esc(type_labels.get(etype, 'Entity Intel'))}</h3>"
     status_line = (
-        f"<p>{_esc(risk['emoji'])} <b>Trust Score:</b> <code>{risk['score']}/100</code> ({_esc(risk['label'])})"
-        f" · 🔎 Lookups: <code>{intel.get('lookup_count', 1)}</code></p>"
+        f"<p>{_esc(risk['emoji'])} <b>Trust:</b> <code>{risk['score']}/100</code> ({_esc(risk['label'])})"
+        f" · 🔎 Lookups: <code>{intel.get('lookup_count', 1)}</code>{speed_str}</p>"
     )
 
     if etype == "contact" and not intel.get("entity_id"):
@@ -200,6 +203,8 @@ def render_intel_rich_html(
         net_rows.append(_tr("📱 Phone", phone_txt))
         if intel.get("accent_color"):
             net_rows.append(_tr("🎨 Accent Color", _esc(intel["accent_color"])))
+        if intel.get("birthday"):
+            net_rows.append(_tr("🎂 Birthday", f"<code>{_esc(intel['birthday'])}</code>"))
         if intel.get("personal_channel"):
             pch = intel["personal_channel"]
             pch_lbl = _esc(pch.get("title", "Channel"))
@@ -210,17 +215,34 @@ def render_intel_rich_html(
             net_rows.append(_tr("🎁 Star Gifts", f"<code>{intel['stargifts_count']}</code>"))
         if intel.get("common_chats_count") is not None:
             net_rows.append(_tr("🤝 Common Chats", f"<code>{intel['common_chats_count']}</code>"))
+        if intel.get("send_paid_stars"):
+            net_rows.append(_tr("⭐ Paid Message", f"<code>{intel['send_paid_stars']} Stars</code>"))
+        if intel.get("voice_calls") or intel.get("video_calls"):
+            c_txt = "Voice" + (" + Video" if intel.get("video_calls") else "") + (" (Private)" if intel.get("calls_private") else "")
+            net_rows.append(_tr("📞 Calls", _esc(c_txt)))
+        if etype == "bot" and intel.get("bot_active_users"):
+            net_rows.append(_tr("📈 Monthly Users", f"<code>{int(intel['bot_active_users']):,}</code>"))
         if etype == "bot" and intel.get("bot_features"):
             net_rows.append(_tr("⚙️ Bot Capabilities", _esc(" · ".join(intel["bot_features"]))))
+        if intel.get("bot_verif_desc"):
+            net_rows.append(_tr("🏛️ Verified By", _esc(intel["bot_verif_desc"])))
         if intel.get("privacy_flags"):
             net_rows.append(_tr("🔒 Privacy Flags", _esc(", ".join(intel["privacy_flags"]))))
     else:
         if intel.get("linked_chat_id"):
             net_rows.append(_tr("🔗 Linked Chat", f"<code>{intel['linked_chat_id']}</code>"))
         if intel.get("stickerset"):
-            net_rows.append(_tr("🎭 Sticker Set", _esc(intel["stickerset"])))
+            ss = _esc(intel["stickerset"])
+            net_rows.append(_tr("🎭 Sticker Set", f'<a href="https://t.me/addstickers/{ss}">{ss}</a>'))
+        if intel.get("emojiset"):
+            es = _esc(intel["emojiset"])
+            net_rows.append(_tr("✨ Emoji Set", f'<a href="https://t.me/addemoji/{es}">{es}</a>'))
         if intel.get("boosts_applied"):
             net_rows.append(_tr("⚡ Boosts", f"<code>{intel['boosts_applied']}</code>"))
+        if intel.get("stargifts_count"):
+            net_rows.append(_tr("🎁 Star Gifts", f"<code>{intel['stargifts_count']}</code>"))
+        if intel.get("chat_location"):
+            net_rows.append(_tr("📍 Location", _esc(intel["chat_location"])))
         if intel.get("flags"):
             net_rows.append(_tr("🚩 Chat Flags", _esc(" · ".join(intel["flags"]))))
 
@@ -282,9 +304,14 @@ def render_intel_fallback_html(intel: dict[str, Any], bot_username: str = "Galac
         lines.append(f"├ 👥 <b>Members:</b> {intel['members_count']:,}")
     if intel.get("last_seen"):
         lines.append(f"├ 👀 <b>Last Seen:</b> {_esc(intel['last_seen'])}")
+    if intel.get("bot_active_users"):
+        lines.append(f"├ 📈 <b>Monthly Users:</b> {int(intel['bot_active_users']):,}")
     if intel.get("stargifts_count"):
         lines.append(f"├ 🎁 <b>Star Gifts:</b> {intel['stargifts_count']}")
-    lines.append(f"└ 🔎 <b>Source:</b> <i>{_esc(intel.get('source', 'Hybrid'))}</i>")
+    if intel.get("birthday"):
+        lines.append(f"├ 🎂 <b>Birthday:</b> <code>{_esc(intel['birthday'])}</code>")
+    sp_txt = f" ({intel['latency_ms']} ms)" if intel.get("latency_ms") is not None else ""
+    lines.append(f"└ 🔎 <b>Source:</b> <i>{_esc(intel.get('source', 'Hybrid'))}{sp_txt}</i>")
     if intel.get("bio"):
         lines.append(f"\n📝 <b>Bio:</b> {_esc(intel['bio'][:300])}")
     lines.append(f"\n<i>🌌 @{_esc(bot_username)}</i>")

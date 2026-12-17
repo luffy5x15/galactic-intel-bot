@@ -54,9 +54,13 @@ async def lifespan(app: FastAPI):
                 }
             })
     router = BotRouter(settings, bot_api, mtproto, intel_service, db, bot_username=bot_username)
+    # Warm MTProto dialogs + contacts in background so numeric IDs resolve instantly without slowing boot
+    warm_task = asyncio.create_task(mtproto.warmup(limit=200)) if mtproto.enabled else None
     try:
         yield
     finally:
+        if warm_task and not warm_task.done():
+            warm_task.cancel()
         await mtproto.close()
         await bot_api.close()
         await db.close()
@@ -208,6 +212,15 @@ async def intel_pfp_proxy(target: str, init_data: str = Query("")):
             dl = await bot_api.download_file_by_id(fid)
             if dl:
                 return Response(content=dl[0], media_type=dl[1], headers={"Cache-Control": "public, max-age=300"})
+    snap = await db.get_snapshot(
+        entity_id=arg if isinstance(arg, int) else None,
+        username=arg if isinstance(arg, str) else "",
+    )
+    shared_fid = (snap or {}).get("shared_photo_file_id")
+    if shared_fid:
+        dl = await bot_api.download_file_by_id(shared_fid)
+        if dl:
+            return Response(content=dl[0], media_type=dl[1], headers={"Cache-Control": "public, max-age=300"})
     raise HTTPException(status_code=404, detail="No profile photo")
 
 
