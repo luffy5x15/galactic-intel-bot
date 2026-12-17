@@ -446,12 +446,15 @@ class Database:
                 cur_pch = (intel.get("personal_channel") or {}).get("title") or ""
                 prev_badges = ", ".join(prev_data.get("badges") or [])
                 cur_badges = ", ".join(intel.get("badges") or [])
+                prev_pfp_id = str(prev_data.get("top_pfp_id") or "")
+                cur_pfp_id = str(intel.get("top_pfp_id") or "")
+                prev_cnt = str(prev_data.get("pfp_count") or 0)
+                cur_cnt = str(intel.get("pfp_count") or 0)
                 watched_fields = [
-                    ("Name", prev_data.get("full_name") or prev_data.get("title") or "", title),
+                    ("Name", (prev_data.get("full_name") or prev_data.get("title") or "").strip(), title.strip()),
                     ("Username", (prev_data.get("username") or "").lstrip("@"), username),
                     ("Extra Usernames", prev_extras, cur_extras),
                     ("Bio", (prev_data.get("bio") or "").strip(), (intel.get("bio") or "").strip()),
-                    ("Profile Media", str(prev_data.get("pfp_count") or 0), str(intel.get("pfp_count") or 0)),
                     ("Phone", prev_data.get("phone_number") or "", phone),
                     ("Personal Channel", prev_pch, cur_pch),
                     ("Status Badges", prev_badges, cur_badges),
@@ -463,6 +466,19 @@ class Database:
                             "INSERT INTO entity_history (entity_key, entity_id, field_name, old_value, new_value, detected_at) VALUES (?, ?, ?, ?, ?, ?)",
                             ekey, eid, fname, old_v, new_v, now,
                         )
+                if cur_cnt != prev_cnt:
+                    changes.append({"field": "Profile Media", "old": prev_cnt, "new": cur_cnt, "at": now})
+                    await self._exec(
+                        "INSERT INTO entity_history (entity_key, entity_id, field_name, old_value, new_value, detected_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        ekey, eid, "Profile Media", prev_cnt, cur_cnt, now,
+                    )
+                elif prev_pfp_id and cur_pfp_id and cur_pfp_id != prev_pfp_id:
+                    ov, nv = f"Photo #{prev_cnt}", f"Updated PFP #{cur_cnt}"
+                    changes.append({"field": "Profile Photo", "old": ov, "new": nv, "at": now})
+                    await self._exec(
+                        "INSERT INTO entity_history (entity_key, entity_id, field_name, old_value, new_value, detected_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        ekey, eid, "Profile Photo", ov, nv, now,
+                    )
 
         intel["first_seen_ts"] = first_seen_ts
         intel["lookup_count"] = lookup_count
@@ -582,10 +598,116 @@ class Database:
                 name_clean, uname, json.dumps(prev_data, ensure_ascii=False), now, prev["entity_key"],
             )
 
-        if len(self._passive_mem) > 2000:
+        if len(self._passive_mem) > 4000:
             self._passive_mem.clear()
         self._passive_mem[entity_id] = (name_clean, uname, now)
         return changes
+
+    async def sync_passive_batch(self, peers: list[tuple[int, str, str, str]]) -> list[tuple[int, list[dict[str, Any]]]]:
+        """Single-query startup/warmup baseline sync + offline change detector across 200+ dialogs & contacts."""
+        now = time.time()
+        deduped: dict[int, tuple[int, str, str, str]] = {}
+        for eid, etype, fname, un in peers:
+            if not eid:
+                continue
+            un_c = (un or "").lstrip("@")
+            nm_c = (fname or "").strip() or f"User {eid}"
+            mem = self._passive_mem.get(eid)
+            if mem and mem[0] == nm_c and mem[1] == un_c:
+                continue
+            deduped[eid] = (eid, etype, nm_c, un_c)
+        if not deduped:
+            return []
+
+        ids = list(deduped.keys())
+        if self.is_pg:
+            existing_rows = await self._fetchall(
+                "SELECT entity_key, entity_id, title, username, snapshot_json, updated_at FROM entity_snapshots WHERE entity_id = ANY($1::bigint[])",
+                ids,
+            )
+        else:
+            ph = ",".join("?" for _ in ids)
+            existing_rows = await self._fetchall(
+                f"SELECT entity_key, entity_id, title, username, snapshot_json, updated_at FROM entity_snapshots WHERE entity_id IN ({ph})",
+                *ids,
+            )
+        by_eid: dict[int, dict[str, Any]] = {}
+        for r in existing_rows:
+            if r.get("entity_id") is not None:
+                by_eid[int(r["entity_id"])] = r
+
+        detected_all: list[tuple[int, list[dict[str, Any]]]] = []
+        for eid, (_, etype, nm_c, un_c) in deduped.items():
+            prev = by_eid.get(eid)
+            ekey = f"{etype}:{eid}"
+            if not prev:
+                base_snap = {
+                    "source": "MTProto Warmup Baseline",
+                    "entity_type": etype,
+                    "entity_id": eid,
+                    "peer_id": abs(int(str(eid).replace("-100", ""))),
+                    "title": nm_c,
+                    "full_name": nm_c,
+                    "username": un_c or None,
+                    "all_usernames": [un_c] if un_c else [],
+                    "first_seen_ts": now,
+                    "lookup_count": 1,
+                    "badges": ["Auto-Tracked"],
+                }
+                sjson = json.dumps(base_snap, ensure_ascii=False)
+                if self.is_pg:
+                    await self._exec(
+                        "INSERT INTO entity_snapshots (entity_key, entity_id, entity_type, title, username, phone_number, dc_id, lookup_count, snapshot_json, updated_at) VALUES (?, ?, ?, ?, ?, '', NULL, 1, ?, ?) ON CONFLICT (entity_key) DO NOTHING",
+                        ekey, eid, etype, nm_c, un_c, sjson, now,
+                    )
+                else:
+                    await self._exec(
+                        "INSERT OR IGNORE INTO entity_snapshots (entity_key, entity_id, entity_type, title, username, phone_number, dc_id, lookup_count, snapshot_json, updated_at) VALUES (?, ?, ?, ?, ?, '', NULL, 1, ?, ?)",
+                        ekey, eid, etype, nm_c, un_c, sjson, now,
+                    )
+                self._passive_mem[eid] = (nm_c, un_c, now)
+                continue
+
+            try:
+                pdata = json.loads(prev["snapshot_json"])
+            except Exception:
+                pdata = {}
+            old_nm = (pdata.get("full_name") or pdata.get("title") or prev.get("title") or "").strip()
+            old_un = (pdata.get("username") or prev.get("username") or "").lstrip("@")
+            changes: list[dict[str, Any]] = []
+            for fname_k, ov, nv in [("Name", old_nm, nm_c), ("Username", old_un, un_c)]:
+                if nv != ov and (ov or nv):
+                    changes.append({"field": fname_k, "old": ov, "new": nv, "at": now})
+                    await self._exec(
+                        "INSERT INTO entity_history (entity_key, entity_id, field_name, old_value, new_value, detected_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        prev["entity_key"], eid, fname_k, ov, nv, now,
+                    )
+            if changes:
+                self._snap_mem.pop(prev["entity_key"], None)
+                self._hist_mem.pop(prev["entity_key"], None)
+                pdata["full_name"] = nm_c
+                pdata["title"] = nm_c
+                pdata["username"] = un_c or None
+                if un_c and un_c not in (pdata.get("all_usernames") or []):
+                    pdata["all_usernames"] = [un_c] + [u for u in (pdata.get("all_usernames") or []) if u != un_c]
+                pdata.setdefault("first_seen_ts", prev.get("updated_at") or now)
+                await self._exec(
+                    "UPDATE entity_snapshots SET title = ?, username = ?, snapshot_json = ?, updated_at = ? WHERE entity_key = ?",
+                    nm_c, un_c, json.dumps(pdata, ensure_ascii=False), now, prev["entity_key"],
+                )
+                detected_all.append((eid, changes))
+            self._passive_mem[eid] = (nm_c, un_c, now)
+        return detected_all
+
+    async def resolve_entity_id_by_old_username(self, username: str) -> int | None:
+        un = (username or "").strip().lstrip("@").lower()
+        if not un:
+            return None
+        row = await self._fetchone(
+            "SELECT entity_id FROM entity_history WHERE entity_id IS NOT NULL AND field_name IN ('Username', 'username', 'Extra Usernames') AND (LOWER(old_value) = ? OR LOWER(new_value) = ?) ORDER BY detected_at DESC LIMIT 1",
+            un, un,
+        )
+        return int(row["entity_id"]) if row and row.get("entity_id") else None
 
     async def watch_peer(self, target_key: str, entity_id: int | None, username: str | None, entity_type: str, full_name: str, watcher_id: int, notify: bool = True) -> None:
         now = time.time()

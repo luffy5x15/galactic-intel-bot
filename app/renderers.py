@@ -190,12 +190,13 @@ def build_ownership_picker_keyboard(public_url: str = "") -> dict[str, Any]:
             },
         ],
         [
-            {"text": "🔙 Main Peer Picker"},
+            {"text": "👻 Left Owned Vault", "style": "danger"},
             {"text": "👑 What I Own", "style": "success"},
+            {"text": "🔙 Main Peer Picker"},
         ],
     ]
     if public_url:
-        rows[-1].insert(1, {"text": "🏰 Empire Vault", "style": "primary", "web_app": {"url": f"{public_url}?tab=empire"}})
+        rows[-1].insert(2, {"text": "🏰 Empire Vault", "style": "primary", "web_app": {"url": f"{public_url}?tab=empire"}})
     return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
 
 
@@ -278,12 +279,13 @@ def build_history_inline_markup(eid: int | str, etype: str = "user", is_watched:
             {"text": "🔄 Scan Now", "callback_data": f"histref:{etype}:{eid}"[:64], "style": "primary"},
         ],
         [
+            {"text": "🔍 Archive Scan", "callback_data": f"histdeep:{etype}:{eid}"[:64]},
             {"text": "🪪 Full Dossier", "callback_data": f"ref:{etype}:{eid}"[:64]},
         ],
     ]
     if public_url:
         q = username or str(eid)
-        rows[1].append({"text": "🌌 Studio History", "web_app": {"url": f"{public_url}?q={q}"}})
+        rows.append([{"text": "🌌 Studio History", "web_app": {"url": f"{public_url}?q={q}"}}])
     return {"inline_keyboard": rows}
 
 
@@ -549,6 +551,8 @@ def render_history_rich_html(
     lookup_count: int = 1,
     current_username: str | None = None,
     is_watched: bool = False,
+    pfp_timeline: list[dict[str, Any]] | None = None,
+    archive_mentions: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     name_events = [h for h in history if h.get("field_name") in ("Name", "full_name", "First Name")]
     user_events = [h for h in history if h.get("field_name") in ("Username", "username", "Extra Usernames")]
@@ -596,7 +600,7 @@ def render_history_rich_html(
     )
     tbl_un = f"<table bordered striped compact><caption>🔗 @Username History ({len(user_events)} changes)</caption><tr><th>#</th><th>Date</th><th>Handle / Transition</th></tr>{''.join(un_rows)}</table>"
 
-    # 3. Bio, PFP, Phone & Status Telemetry Table
+    # 3. Bio, PFP & Status Telemetry Table
     extra_block = ""
     if other_events:
         ex_rows = "".join(
@@ -607,15 +611,35 @@ def render_history_rich_html(
         )
         extra_block = f"<table bordered striped compact><caption>📝 Bio, PFP &amp; Status Changes ({len(other_events)})</caption><tr><th>Date</th><th>Field</th><th>Transition</th></tr>{ex_rows}</table>"
 
+    # 4. Historical Profile Photo Upload Dates (Direct Telegram metadata, zero quota!)
+    pfp_block = ""
+    if pfp_timeline:
+        p_rows = "".join(
+            f'<tr><td><code>#{p["index"]}</code></td><td><tg-time unix="{int(p["date"])}" format="rD">{_short_ts(p["date"])}</tg-time></td>'
+            f'<td>{"🎬 Video PFP" if p.get("is_video") else "🖼️ Profile Photo"} uploaded</td></tr>'
+            for p in pfp_timeline[:8]
+        )
+        pfp_block = f"<table bordered striped compact><caption>🖼️ Telegram PFP Upload Timeline ({len(pfp_timeline)} media)</caption><tr><th>#</th><th>Uploaded</th><th>Type</th></tr>{p_rows}</table>"
+
+    # 5. Archive Mention Hits (if user tapped Deep Archive Scan — quota-free userbot search)
+    arch_block = ""
+    if archive_mentions:
+        a_rows = "".join(
+            f'<tr><td><code>{_esc(a.get("field"))}</code></td><td><b>{_esc(a.get("value"))}</b></td>'
+            f'<td>{_esc(a.get("chat") or "Archive")}<br><small>{_short_ts(a.get("date"))}</small></td></tr>'
+            for a in archive_mentions[:8]
+        )
+        arch_block = f"<table bordered striped compact><caption>📜 Recovered Chat Archive Records ({len(archive_mentions)})</caption><tr><th>Field</th><th>Found Value</th><th>Source Chat</th></tr>{a_rows}</table>"
+
     tip = (
         ""
-        if history
-        else "<p><i>💡 Passive group tracking + Watch Live Changes capture future edits automatically (even without manual lookups).</i></p>"
+        if (history or archive_mentions)
+        else "<p><i>⚡ Real-time MTProto Push Listener + Watch Live Changes capture future Name/@Username/PFP edits automatically in &lt;1s (zero quota!). Tap <b>🔍 Archive Scan</b> for past group mentions.</i></p>"
     )
     rich = (
         f"<h3>🕰️ Galactic SangMata+ History · {_esc(title)}</h3>"
-        f"{summary_line}{tbl_names}{tbl_un}{extra_block}{tip}"
-        f"<footer>🌌 @{_esc(bot_username)} · SangMata+ Change Intelligence</footer>"
+        f"{summary_line}{tbl_names}{tbl_un}{extra_block}{pfp_block}{arch_block}{tip}"
+        f"<footer>🌌 @{_esc(bot_username)} · Real-Time Zero-Quota Change Tracker</footer>"
     )
 
     fb_lines = [
@@ -634,6 +658,12 @@ def render_history_rich_html(
         fb_lines.append("\n<b>📝 Other Changes:</b>")
         for h in other_events[:5]:
             fb_lines.append(f"• {_esc(h['field_name'])}: {_esc(h.get('old_value') or '∅')} ➔ <b>{_esc(h.get('new_value') or '∅')}</b>")
+    if pfp_timeline:
+        fb_lines.append(f"\n<b>🖼️ PFP Upload Timeline ({len(pfp_timeline)}):</b> " + ", ".join(f"#{p['index']} [{_short_ts(p['date'])}]" for p in pfp_timeline[:5]))
+    if archive_mentions:
+        fb_lines.append("\n<b>📜 Archive Mentions:</b>")
+        for a in archive_mentions[:5]:
+            fb_lines.append(f"• {_esc(a.get('field'))}: <b>{_esc(a.get('value'))}</b> ({_esc(a.get('chat'))})")
     return rich, "\n".join(fb_lines)
 
 
@@ -679,20 +709,22 @@ def render_ownership_rich_html(
     own_data: dict[str, Any],
     filter_key: str = "all",
     page: int = 0,
-    per_page: int = 10,
+    per_page: int = 6,
     bot_username: str = "GalacticIntel_bot",
     public_url: str = "",
 ) -> tuple[str, str, dict[str, Any]]:
     s = own_data.get("summary") or {}
     buckets = {
         "left": own_data.get("left_owned") or [],
+        "inact": own_data.get("inactive_owned") or [],
         "pub": own_data.get("public_owned") or [],
         "priv": own_data.get("private_owned") or [],
         "admin": own_data.get("admined") or [],
         "all": own_data.get("items") or [],
     }
     labels = {
-        "left": "👻 Left / Inactive Owned",
+        "left": "👻 Left Owned (Existing Only)",
+        "inact": "🗃️ Inactive Owned",
         "pub": "🌐 Public Owned",
         "priv": "🔒 Private Owned",
         "admin": "🛡️ Admined Chats",
@@ -704,13 +736,17 @@ def render_ownership_rich_html(
     cur_page = max(0, min(page, total_pages - 1))
     page_slice = active_list[cur_page * per_page : (cur_page + 1) * per_page]
 
+    dead_filtered = int(own_data.get("filtered_dead_count") or 0)
+    dead_note = f" · 🧹 {dead_filtered} non-existent/empty hidden" if dead_filtered else ""
+
     sum_rows = (
-        f"<tr><td>🌐 <b>Public Owned</b></td><td><code>{s.get('public_owned', 0)}</code> (Public Links Used: <code>{s.get('public_slots_used', 0)}</code>)</td></tr>"
+        f"<tr><td>🌐 <b>Public Owned</b></td><td><code>{s.get('public_owned', 0)}</code> (Public Slots Used: <code>{s.get('public_slots_used', 0)}</code>)</td></tr>"
         f"<tr><td>🔒 <b>Private Owned</b></td><td><code>{s.get('private_owned', 0)}</code></td></tr>"
-        f"<tr><td>👻 <b>Left / Inactive Owned</b></td><td><code>{s.get('left_owned', 0)}</code> (Public: <code>{s.get('left_owned_public', 0)}</code> · Private: <code>{s.get('left_owned_private', 0)}</code>)</td></tr>"
-        f"<tr><td>🛡️ <b>Admined Chats</b></td><td><code>{s.get('admined', 0)}</code> (Left: <code>{s.get('admined_left', 0)}</code>)</td></tr>"
+        f"<tr><td>🗃️ <b>Inactive Owned</b></td><td><code>{s.get('inactive_owned', 0)}</code> (Pub: <code>{s.get('inactive_owned_public', 0)}</code> · Priv: <code>{s.get('inactive_owned_private', 0)}</code>)</td></tr>"
+        f"<tr><td>👻 <b>Left Owned</b></td><td><code>{s.get('left_owned', 0)}</code> (Pub: <code>{s.get('left_owned_public', 0)}</code> · Priv: <code>{s.get('left_owned_private', 0)}</code>)</td></tr>"
+        f"<tr><td>🛡️ <b>Admined Chats</b></td><td><code>{s.get('admined', 0)}</code> (Active: <code>{s.get('admined_active', 0)}</code> · Inact: <code>{s.get('admined_inactive', 0)}</code> · Left: <code>{s.get('admined_left', 0)}</code>)</td></tr>"
     )
-    summary_tbl = f"<table bordered striped compact><caption>📊 Account Ownership Breakdown · ⚡ {own_data.get('latency_ms', 0)} ms</caption><tr><th>Category</th><th>Count</th></tr>{sum_rows}</table>"
+    summary_tbl = f"<table bordered striped compact><caption>📊 Account Ownership Breakdown · ⚡ {own_data.get('latency_ms', 0)} ms{dead_note}</caption><tr><th>Category</th><th>Count</th></tr>{sum_rows}</table>"
 
     item_rows = []
     for idx, ch in enumerate(page_slice, cur_page * per_page + 1):
@@ -720,6 +756,9 @@ def render_ownership_rich_html(
         un = ch.get("username")
         if un:
             link_html = f'<a href="https://t.me/{_esc(un)}"><b>{title_e}</b></a><br><code>@{_esc(un)}</code> · <code>{cid}</code>'
+        elif ch.get("status") == "left":
+            # Avoid broken t.me/c/ link for left private channels (Telegram shows "channel doesn't exist" before rejoining!)
+            link_html = f'<b>{title_e}</b><br><code>{cid}</code> · <i>Tap 🚪 Rejoin below</i>'
         else:
             link_html = f'<a href="https://t.me/c/{raw_id}/1"><b>{title_e}</b></a><br><code>{cid}</code>'
 
@@ -739,12 +778,12 @@ def render_ownership_rich_html(
             f"<tr><th>#</th><th>Chat &amp; Handle / ID</th><th>State</th><th>Members</th><th>Role &amp; Created</th></tr>{''.join(item_rows)}</table>"
         )
     else:
-        items_tbl = f"<p>⬜ No chats in <b>{_esc(labels.get(filter_key, filter_key))}</b>. Tap <b>👻 Takeout Left Scan</b> below if searching archived left channels!</p>"
+        items_tbl = f"<p>⬜ No chats in <b>{_esc(labels.get(filter_key, filter_key))}</b>. Tap <b>👻 Takeout Left Scan</b> below to uncover archived left channels!</p>"
 
     takeout_note = (
-        "<p><i>✅ Deep Takeout Left-Channel Archive merged cleanly!</i></p>"
+        "<p><i>✅ Deep Takeout Left-Channel Archive merged &amp; non-existent chats filtered! Tap any channel button below to <b>🚪 Rejoin</b> or <b>🔍 Inspect</b>.</i></p>"
         if own_data.get("takeout_scanned")
-        else "<p><i>💡 Showing Dialogs + AdminedPublic + Inactive + DiscussionGroups. Tap <b>👻 Takeout Left Scan</b> for complete account-wide left-channel history.</i></p>"
+        else "<p><i>💡 Left &amp; Inactive are separated. Tap any item button below to <b>🚪 Rejoin</b> or <b>🔍 Inspect</b>, or run <b>👻 Takeout Left Scan</b> for deep left history.</i></p>"
     )
     rich = (
         f"<h3>👑 Galactic What I Own &amp; Left-Channel Vault</h3>"
@@ -754,28 +793,60 @@ def render_ownership_rich_html(
 
     fb_lines = [
         f"👑 <b>Galactic Ownership Vault — {_esc(labels.get(filter_key, 'All'))}</b>",
-        f"🌐 Public Owned: <b>{s.get('public_owned', 0)}</b> | 🔒 Private Owned: <b>{s.get('private_owned', 0)}</b> | 👻 Left Owned: <b>{s.get('left_owned', 0)}</b> | 🛡️ Admined: <b>{s.get('admined', 0)}</b>\n",
+        f"🌐 Pub: <b>{s.get('public_owned', 0)}</b> | 🔒 Priv: <b>{s.get('private_owned', 0)}</b> | 🗃️ Inact: <b>{s.get('inactive_owned', 0)}</b> | 👻 Left: <b>{s.get('left_owned', 0)}</b> | 🛡️ Adm: <b>{s.get('admined', 0)}</b>\n",
     ]
     for idx, ch in enumerate(page_slice, cur_page * per_page + 1):
         tag = f"@{ch['username']}" if ch.get("username") else f"<code>{ch['chat_id']}</code>"
         fb_lines.append(f"{idx}. <b>{_esc(ch['title'])}</b> [{ch['status']}/{ch['visibility']}] — {tag}")
     fallback = "\n".join(fb_lines)
 
+    def _short(txt: str, mx: int = 18) -> str:
+        t = (txt or "Chat").strip()
+        return t if len(t) <= mx else (t[: mx - 1] + "…")
+
     kb_rows: list[list[dict[str, Any]]] = [
         [
             {"text": f"👻 Left ({s.get('left_owned', 0)})", "callback_data": "wo:left:0", "style": "danger" if filter_key == "left" else "primary"},
+            {"text": f"🗃️ Inact ({s.get('inactive_owned', 0)})", "callback_data": "wo:inact:0", "style": "success" if filter_key == "inact" else "primary"},
             {"text": f"🌐 Pub ({s.get('public_owned', 0)})", "callback_data": "wo:pub:0", "style": "success" if filter_key == "pub" else "primary"},
+        ],
+        [
             {"text": f"🔒 Priv ({s.get('private_owned', 0)})", "callback_data": "wo:priv:0", "style": "success" if filter_key == "priv" else "primary"},
-            {"text": f"🛡️ Adm ({s.get('admined', 0)})", "callback_data": "wo:admin:0"},
-        ]
+            {"text": f"🛡️ Adm ({s.get('admined', 0)})", "callback_data": "wo:admin:0", "style": "success" if filter_key == "admin" else "primary"},
+            {"text": f"📋 All ({s.get('total', 0)})", "callback_data": "wo:all:0", "style": "success" if filter_key == "all" else "primary"},
+        ],
     ]
-    nav_row: list[dict[str, Any]] = []
-    if cur_page > 0:
-        nav_row.append({"text": "◀️ Prev", "callback_data": f"wo:{filter_key}:{cur_page - 1}"})
-    nav_row.append({"text": f"📋 All ({s.get('total', 0)})", "callback_data": "wo:all:0"})
-    if cur_page + 1 < total_pages:
-        nav_row.append({"text": "Next ▶️", "callback_data": f"wo:{filter_key}:{cur_page + 1}"})
-    kb_rows.append(nav_row)
+
+    # Proper inline action buttons for Left Owned (🚪 Rejoin + 🔍 Inspect) & Owned/Inactive/Admined chats
+    pair_buf: list[dict[str, Any]] = []
+    for idx, ch in enumerate(page_slice, cur_page * per_page + 1):
+        cid = ch.get("chat_id")
+        st_lbl = _short(ch.get("title") or str(cid), 17)
+        if ch.get("status") == "left":
+            if pair_buf:
+                kb_rows.append(pair_buf)
+                pair_buf = []
+            kb_rows.append([
+                {"text": f"🚪 Rejoin #{idx} · {st_lbl}", "callback_data": f"worejoin:{cid}:{filter_key}:{cur_page}"[:64], "style": "success"},
+                {"text": f"🔍 #{idx}", "callback_data": f"wolook:{cid}"[:64], "style": "primary"},
+            ])
+        else:
+            ico = "🗃️" if ch.get("status") == "inactive" else ("🛡️" if ch.get("role") == "admin" else "👑")
+            pair_buf.append({"text": f"{ico} #{idx} · {_short(ch.get('title') or str(cid), 15)}", "callback_data": f"wolook:{cid}"[:64]})
+            if len(pair_buf) == 2:
+                kb_rows.append(pair_buf)
+                pair_buf = []
+    if pair_buf:
+        kb_rows.append(pair_buf)
+
+    if total_pages > 1:
+        nav_row: list[dict[str, Any]] = []
+        if cur_page > 0:
+            nav_row.append({"text": "◀️ Prev", "callback_data": f"wo:{filter_key}:{cur_page - 1}"})
+        nav_row.append({"text": f"📄 Page {cur_page + 1}/{total_pages}", "callback_data": "wonop"})
+        if cur_page + 1 < total_pages:
+            nav_row.append({"text": "Next ▶️", "callback_data": f"wo:{filter_key}:{cur_page + 1}"})
+        kb_rows.append(nav_row)
 
     act_row: list[dict[str, Any]] = [
         {"text": "👻 Takeout Left Scan", "callback_data": "wotk", "style": "danger"},

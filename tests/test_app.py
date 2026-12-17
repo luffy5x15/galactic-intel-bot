@@ -229,6 +229,15 @@ def run_tests():
             hist_html = [p for m, p in captured_calls if m == "sendRichMessage"][-1]["rich_message"]["html"]
             assert "SangMata+ History" in hist_html and "Emperor Shanks" in hist_html and "redhair_new" in hist_html
 
+            # Old username lookup resolution via entity_history -> /api/intel/lookup resolves old @redhair_old to 999888777!
+            old_lk = client.post("/api/intel/lookup", json={"target": "@redhair_old"}, headers=user_hdr)
+            assert old_lk.status_code == 200 and old_lk.json()["ok"] is True
+            assert old_lk.json()["intel"]["entity_id"] == 999888777 and len(old_lk.json()["history"]) >= 2
+
+            # Deep History Mini App endpoint test
+            dh = client.get("/api/intel/history/deep/999888777", headers=user_hdr)
+            assert dh.status_code == 200 and dh.json()["ok"] is True
+
             # Watch toggle via Mini App API
             wr = client.post("/api/intel/watch", json={"entity_key": "user:999888777", "entity_id": 999888777, "full_name": "Emperor Shanks", "watch": True}, headers=user_hdr)
             assert wr.status_code == 200 and wr.json()["watched"] is True
@@ -245,7 +254,7 @@ def run_tests():
             ping_html = [p for m, p in captured_calls if m == "sendRichMessage"][-1]["rich_message"]["html"]
             assert "Galactic Telemetry" in ping_html
 
-            # 9. WhatIOwn & Left Channels RBAC + Deep Scan + Universal Picker Tests
+            # 9. WhatIOwn & Left Channels RBAC + Separate Inactive + Rejoin Inline Buttons Tests
             assert client.get("/api/owner/whatiown", headers=user_hdr).status_code == 403
             assert client.post("/api/owner/whatiown/takeout", headers=user_hdr).status_code == 403
             assert client.post("/api/owner/whatiown/rejoin", json={"chat_id": -1001}, headers=user_hdr).status_code == 403
@@ -253,14 +262,21 @@ def run_tests():
             orig_scan_own = app_main.mtproto.scan_ownership
             async def mock_scan_own(force=False):
                 return {
-                    "ok": True, "latency_ms": 12, "takeout_scanned": False,
-                    "summary": {"total": 3, "public_owned": 1, "private_owned": 1, "left_owned": 1, "left_owned_public": 0, "left_owned_private": 1, "admined": 0, "admined_left": 0, "public_slots_used": 1},
+                    "ok": True, "latency_ms": 12, "takeout_scanned": False, "filtered_dead_count": 2,
+                    "summary": {
+                        "total": 4, "public_owned": 1, "private_owned": 1,
+                        "inactive_owned": 1, "inactive_owned_public": 0, "inactive_owned_private": 1,
+                        "left_owned": 1, "left_owned_public": 0, "left_owned_private": 1,
+                        "admined": 0, "admined_active": 0, "admined_inactive": 0, "admined_left": 0, "public_slots_used": 1,
+                    },
                     "items": [
                         {"chat_id": -100111, "raw_id": 111, "title": "Left Private Ch", "username": None, "kind": "channel", "visibility": "private", "role": "creator", "status": "left", "is_left": True, "members_count": 42, "created_str": "01 Jan 2025", "rights": ["👑 Full Creator"]},
+                        {"chat_id": -100444, "raw_id": 444, "title": "Inactive Priv Grp", "username": None, "kind": "supergroup", "visibility": "private", "role": "creator", "status": "inactive", "is_left": False, "members_count": 12, "created_str": "04 Jan 2025", "rights": ["👑 Full Creator"]},
                         {"chat_id": -100222, "raw_id": 222, "title": "Public Ch", "username": "pub_ch", "kind": "channel", "visibility": "public", "role": "creator", "status": "active", "is_left": False, "members_count": 500, "created_str": "02 Jan 2025", "rights": ["👑 Full Creator"]},
                         {"chat_id": -100333, "raw_id": 333, "title": "Priv Grp", "username": None, "kind": "supergroup", "visibility": "private", "role": "creator", "status": "active", "is_left": False, "members_count": 15, "created_str": "03 Jan 2025", "rights": ["👑 Full Creator"]},
                     ],
                     "left_owned": [{"chat_id": -100111, "raw_id": 111, "title": "Left Private Ch", "username": None, "kind": "channel", "visibility": "private", "role": "creator", "status": "left", "is_left": True, "members_count": 42, "created_str": "01 Jan 2025", "rights": ["👑 Full Creator"]}],
+                    "inactive_owned": [{"chat_id": -100444, "raw_id": 444, "title": "Inactive Priv Grp", "username": None, "kind": "supergroup", "visibility": "private", "role": "creator", "status": "inactive", "is_left": False, "members_count": 12, "created_str": "04 Jan 2025", "rights": ["👑 Full Creator"]}],
                     "public_owned": [{"chat_id": -100222, "raw_id": 222, "title": "Public Ch", "username": "pub_ch", "kind": "channel", "visibility": "public", "role": "creator", "status": "active", "is_left": False, "members_count": 500, "created_str": "02 Jan 2025", "rights": ["👑 Full Creator"]}],
                     "private_owned": [{"chat_id": -100333, "raw_id": 333, "title": "Priv Grp", "username": None, "kind": "supergroup", "visibility": "private", "role": "creator", "status": "active", "is_left": False, "members_count": 15, "created_str": "03 Jan 2025", "rights": ["👑 Full Creator"]}],
                     "admined": [],
@@ -268,7 +284,7 @@ def run_tests():
             app_main.mtproto.scan_ownership = mock_scan_own
             try:
                 own_res = client.get("/api/owner/whatiown", headers=owner_hdr)
-                assert own_res.status_code == 200 and own_res.json()["summary"]["left_owned"] == 1
+                assert own_res.status_code == 200 and own_res.json()["summary"]["left_owned"] == 1 and own_res.json()["summary"]["inactive_owned"] == 1
 
                 # Non-owner gets Universal 7-Category Picker, NOT Owner's private chats!
                 post_upd({
@@ -284,18 +300,57 @@ def run_tests():
                 assert "Left Private Ch" not in guest_msg["rich_message"]["html"]
                 assert "Public Owned Channels" in json.dumps(guest_msg["reply_markup"])
 
-                # Owner gets Deep Ownership Vault with Left / Private / Public tabs!
+                # Owner runs /leftowned -> proper inline Rejoin button, NO broken t.me/c/111 link!
                 post_upd({
                     "update_id": 205,
                     "message": {
                         "message_id": 15,
                         "chat": {"id": 5137934602, "type": "private"},
                         "from": {"id": 5137934602, "first_name": "Luffy"},
-                        "text": "/whatiown",
+                        "text": "/leftowned",
                     },
                 })
                 owner_msg = [p for m, p in captured_calls if m in ("sendRichMessage", "editMessageText")][-1]
-                assert "Left Private Ch" in owner_msg["rich_message"]["html"] and "Galactic What I Own" in owner_msg["rich_message"]["html"]
+                assert "Left Private Ch" in owner_msg["rich_message"]["html"]
+                assert "t.me/c/111/1" not in owner_msg["rich_message"]["html"]
+                mk_dump = json.dumps(owner_msg["reply_markup"])
+                assert "worejoin:-100111:left:0" in mk_dump and "wo:inact:0" in mk_dump
+                assert "Inactive Priv Grp" not in owner_msg["rich_message"]["html"]
+
+                # Tap Inactive Owned tab -> shows ONLY Inactive Priv Grp (separated from Left!)
+                post_upd({
+                    "update_id": 206,
+                    "callback_query": {
+                        "id": "cb_inact",
+                        "from": {"id": 5137934602, "first_name": "Luffy"},
+                        "message": {"message_id": 100, "chat": {"id": 5137934602, "type": "private"}},
+                        "data": "wo:inact:0",
+                    },
+                })
+                inact_ed = [p for m, p in captured_calls if m == "editMessageText"][-1]
+                assert "Inactive Priv Grp" in inact_ed["rich_message"]["html"]
+                assert "Left Private Ch" not in inact_ed["rich_message"]["html"]
+
+                # Tap Rejoin inline button -> calls mtproto.rejoin_channel(-100111) and updates message!
+                orig_rj = app_main.mtproto.rejoin_channel
+                rj_calls = []
+                async def mock_rj(cid):
+                    rj_calls.append(cid)
+                    return {"ok": True, "chat_id": cid}
+                app_main.mtproto.rejoin_channel = mock_rj
+                try:
+                    post_upd({
+                        "update_id": 207,
+                        "callback_query": {
+                            "id": "cb_rj",
+                            "from": {"id": 5137934602, "first_name": "Luffy"},
+                            "message": {"message_id": 100, "chat": {"id": 5137934602, "type": "private"}},
+                            "data": "worejoin:-100111:left:0",
+                        },
+                    })
+                    assert rj_calls == [-100111]
+                finally:
+                    app_main.mtproto.rejoin_channel = orig_rj
             finally:
                 app_main.mtproto.scan_ownership = orig_scan_own
         finally:

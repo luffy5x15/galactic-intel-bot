@@ -60,6 +60,13 @@ class BotRouter:
     async def handle_update(self, upd: dict[str, Any]) -> None:
         if "message" in upd:
             await self._on_message(upd["message"])
+        elif "edited_message" in upd:
+            await self._passive_track_msg_peers(upd["edited_message"])
+        elif "channel_post" in upd:
+            await self._passive_track_msg_peers(upd["channel_post"])
+        elif "chat_member" in upd or "my_chat_member" in upd:
+            cm = upd.get("chat_member") or upd.get("my_chat_member") or {}
+            await self._passive_track_member_update(cm)
         elif "callback_query" in upd:
             await self._on_callback(upd["callback_query"])
         elif "inline_query" in upd:
@@ -222,12 +229,20 @@ class BotRouter:
             if sent_mid:
                 self._bg(self._upgrade_card_with_pfp(chat_id, sent_mid, res, is_group, pfp_idx, bool(watched)))
 
+    async def _passive_track_member_update(self, cm: dict[str, Any]) -> None:
+        nc = cm.get("new_chat_member") or {}
+        u = nc.get("user") or cm.get("from")
+        if u and u.get("id"):
+            fname = " ".join(p for p in [u.get("first_name", ""), u.get("last_name", "")] if p).strip()
+            etype = "bot" if u.get("is_bot") else "user"
+            changes = await self.db.record_passive_observation(int(u["id"]), etype, fname, u.get("username"))
+            if changes:
+                self.mtproto.invalidate_peer(int(u["id"]))
+
     async def _passive_track_msg_peers(self, msg: dict[str, Any]) -> None:
-        """Record passive Name/Username changes from message sender, replies & forwards (0ms when unchanged)."""
+        """Record passive Name/Username changes from senders, replies, forwards, shared users & invalidate stale MTProto cache."""
         candidates = []
-        if msg.get("from") and not (msg["from"].get("is_bot") is None):
-            candidates.append(msg["from"])
-        elif msg.get("from"):
+        if msg.get("from"):
             candidates.append(msg["from"])
         rep = msg.get("reply_to_message") or {}
         if rep.get("from"):
@@ -235,14 +250,36 @@ class BotRouter:
         for obj in (msg.get("forward_origin") or {}, rep.get("forward_origin") or {}):
             if obj.get("sender_user"):
                 candidates.append(obj["sender_user"])
+        for us_u in (msg.get("users_shared") or {}).get("users") or []:
+            if us_u.get("user_id") and (us_u.get("first_name") or us_u.get("username")):
+                candidates.append({
+                    "id": us_u["user_id"],
+                    "first_name": us_u.get("first_name", ""),
+                    "last_name": us_u.get("last_name", ""),
+                    "username": us_u.get("username"),
+                })
 
         for u in candidates:
             uid = u.get("id")
             if not uid:
                 continue
             fname = " ".join(p for p in [u.get("first_name", ""), u.get("last_name", "")] if p).strip()
+            if not fname and not u.get("username"):
+                continue
             etype = "bot" if u.get("is_bot") else "user"
-            await self.db.record_passive_observation(uid, etype, fname, u.get("username"))
+            changes = await self.db.record_passive_observation(int(uid), etype, fname, u.get("username"))
+            if changes:
+                self.mtproto.invalidate_peer(int(uid))
+                if u.get("username"):
+                    self.mtproto.invalidate_peer(u["username"])
+
+        for ch_key in ("sender_chat", "chat"):
+            ch = msg.get(ch_key) or {}
+            cid = ch.get("id")
+            if cid and ch.get("title") and ch.get("type") in ("channel", "group", "supergroup"):
+                ch_changes = await self.db.record_passive_observation(int(cid), ch.get("type", "channel"), ch["title"], ch.get("username"))
+                if ch_changes:
+                    self.mtproto.invalidate_peer(int(cid))
 
     async def _on_message(self, msg: dict[str, Any]) -> None:
         chat = msg.get("chat") or {}
@@ -513,14 +550,19 @@ class BotRouter:
         if cmd_lower == "/history":
             rep_t, hint = self._extract_reply_target_and_hint(msg)
             target = rest or rep_t or str(uid)
-            res = await self.intel.lookup(target, actor_id=uid, fallback_hint=hint)
+            # Live force_refresh check so recent Name/@Username/PFP edits are caught immediately!
+            res = await self.intel.lookup(target, actor_id=uid, force_refresh=True, fallback_hint=hint)
             if not res.get("ok"):
                 await self.bot_api.send_message(chat_id, f"⚠️ {_esc(res.get('error'))}", reply_to_message_id=msg_id)
                 return
             data = res["intel"]
             eid = data.get("entity_id") or target
             etype = data.get("entity_type") or "user"
-            is_w = await self.db.is_watched(entity_id=data.get("entity_id"))
+            t_arg = (data.get("username") or "").lstrip("@") or eid
+            pfp_tl, is_w = await asyncio.gather(
+                self.mtproto.get_pfp_timeline(t_arg) if (self.mtproto.enabled and int(data.get("pfp_count") or 0) > 0) else asyncio.sleep(0, result=[]),
+                self.db.is_watched(entity_id=data.get("entity_id")),
+            )
             rich, fb = render_history_rich_html(
                 data.get("full_name", target),
                 eid,
@@ -529,12 +571,13 @@ class BotRouter:
                 first_seen_ts=data.get("first_seen_ts"),
                 lookup_count=int(data.get("lookup_count") or 1),
                 current_username=data.get("username"),
-                is_watched=is_w,
+                is_watched=bool(is_w),
+                pfp_timeline=pfp_tl,
             )
             mk = build_history_inline_markup(
                 eid,
                 etype=etype,
-                is_watched=is_w,
+                is_watched=bool(is_w),
                 public_url="" if not is_private else self.settings.public_url,
                 username=(data.get("username") or ""),
             )
@@ -610,6 +653,9 @@ class BotRouter:
         # Plain DM lookups (no /command needed)
         if is_private:
             t_low = text.lower()
+            if "left owned" in t_low:
+                await self._handle_whatiown(chat_id, msg_id, uid, filter_key="left")
+                return
             if "what i own" in t_low:
                 await self._handle_whatiown(chat_id, msg_id, uid, filter_key="all")
                 return
@@ -1045,9 +1091,40 @@ class BotRouter:
             await self.bot_api.edit_rich_message(chat_id, msg.get("message_id"), rich, reply_markup=mk, media_items=photo_items)
             return
 
-        if action in ("wo", "woref", "wotk"):
+        if action == "wonop":
+            await _ack("")
+            return
+
+        if action in ("wo", "woref", "wotk", "worejoin", "wolook"):
             if uid != self.settings.owner_id:
                 await _ack("🔒 Owner vault only!")
+                return
+            if action == "wolook":
+                tgt_cid = parts[1] if len(parts) > 1 else ""
+                await _ack("🔍 Inspecting Owned Chat...")
+                res = await self.intel.lookup(tgt_cid, actor_id=uid, force_refresh=True)
+                await self._send_intel_card(chat_id, res, reply_to_id=msg.get("message_id"), is_group=is_group)
+                return
+            if action == "worejoin":
+                rest_parts = data.split(":", 3)
+                cid_s = rest_parts[1] if len(rest_parts) > 1 else "0"
+                fk = rest_parts[2] if len(rest_parts) > 2 else "left"
+                pg = int(rest_parts[3]) if len(rest_parts) > 3 and rest_parts[3].isdigit() else 0
+                cid_i = int(cid_s) if cid_s.lstrip("-").isdigit() else 0
+                rj = await self.mtproto.rejoin_channel(cid_i)
+                if rj.get("ok"):
+                    await _ack("🟢 Rejoined channel!")
+                elif rj.get("dead"):
+                    await _ack("⚠️ Channel no longer exists — removed from list!")
+                else:
+                    await _ack(f"⚠️ {str(rj.get('error') or 'Cannot rejoin')[:120]}")
+                own = await self.mtproto.scan_ownership(force=bool(rj.get("ok")))
+                if not own.get("ok"):
+                    return
+                rich, fb, inline_mk = render_ownership_rich_html(
+                    own, filter_key=fk, page=pg, bot_username=self.bot_username, public_url=self.settings.public_url
+                )
+                await self.bot_api.edit_rich_message(chat_id, msg.get("message_id"), rich, reply_markup=inline_mk)
                 return
             if action == "wotk":
                 await _ack("👻 Running Takeout Left Scan...")
@@ -1075,31 +1152,49 @@ class BotRouter:
                 await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=inline_mk)
             return
 
+        if action in ("hist", "histref", "histdeep") and len(parts) == 3:
+            eid_str = parts[2]
+            await _ack("🔍 Deep Scanning Archive..." if action == "histdeep" else ("🔄 Refreshing Live History..." if action == "histref" else "🕰️ Checking Live History..."))
+            res = await self.intel.lookup(eid_str, actor_id=uid, force_refresh=True)
+            data = res.get("intel") if res.get("ok") else (await self.db.get_snapshot(entity_id=int(eid_str) if eid_str.lstrip("-").isdigit() else None) or {})
+            eid = data.get("entity_id") or (int(eid_str) if eid_str.lstrip("-").isdigit() else None)
+            hist = res.get("history") if res.get("ok") else await self.db.get_history(entity_id=eid, limit=40)
+            t_arg = (data.get("username") or "").lstrip("@") or (eid or eid_str)
+            coros = [
+                self.db.is_watched(entity_id=eid),
+                self.mtproto.get_pfp_timeline(t_arg) if (self.mtproto.enabled and int(data.get("pfp_count") or 0) > 0) else asyncio.sleep(0, result=[]),
+            ]
+            if action == "histdeep" and self.mtproto.enabled and eid:
+                coros.append(self.mtproto.search_archive_mentions(eid, data.get("all_usernames")))
+            else:
+                coros.append(asyncio.sleep(0, result=[]))
+            is_w, pfp_tl, arch_hits = await asyncio.gather(*coros)
+            title = data.get("full_name") or eid_str
+            rich, fb = render_history_rich_html(
+                title, eid_str, hist or [], self.bot_username,
+                first_seen_ts=data.get("first_seen_ts"),
+                lookup_count=int(data.get("lookup_count") or 1),
+                current_username=data.get("username"),
+                is_watched=bool(is_w),
+                pfp_timeline=pfp_tl,
+                archive_mentions=arch_hits,
+            )
+            mk = build_history_inline_markup(
+                eid_str, etype=parts[1], is_watched=bool(is_w),
+                public_url="" if is_group else self.settings.public_url,
+                username=(data.get("username") or ""),
+            )
+            if action in ("histref", "histdeep"):
+                ed = await self.bot_api.edit_rich_message(chat_id, msg.get("message_id"), rich, reply_markup=mk)
+                if not ed.get("ok"):
+                    await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, ephemeral_params=ephem_cb)
+            else:
+                await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, ephemeral_params=ephem_cb)
+            return
+
         await _ack("⏳ Fetching...")
         if action == "pfp" and len(parts) == 3:
             await self._deliver_pfps(chat_id, parts[2], msg.get("message_id"))
-        elif action in ("hist", "histref") and len(parts) == 3:
-            eid_str = parts[2]
-            if action == "histref":
-                await self.intel.lookup(eid_str, actor_id=uid, force_refresh=True)
-            eid = int(eid_str) if eid_str.lstrip("-").isdigit() else None
-            hist = await self.db.get_history(entity_id=eid, limit=40)
-            snap = await self.db.get_snapshot(entity_id=eid)
-            title = (snap or {}).get("full_name") or eid_str
-            is_w = await self.db.is_watched(entity_id=eid)
-            rich, fb = render_history_rich_html(
-                title, eid_str, hist, self.bot_username,
-                first_seen_ts=(snap or {}).get("first_seen_ts"),
-                lookup_count=int((snap or {}).get("lookup_count") or 1),
-                current_username=(snap or {}).get("username"),
-                is_watched=is_w,
-            )
-            mk = build_history_inline_markup(
-                eid_str, etype=parts[1], is_watched=is_w,
-                public_url="" if is_group else self.settings.public_url,
-                username=(snap or {}).get("username") or "",
-            )
-            await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, ephemeral_params=ephem_cb)
         elif action == "wtch" and len(parts) == 3 and uid:
             etype, eid_str = parts[1], parts[2]
             eid = int(eid_str) if eid_str.lstrip("-").isdigit() else None

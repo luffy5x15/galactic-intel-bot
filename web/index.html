@@ -322,10 +322,11 @@
 
     <!-- TAB 5: OWNER WHAT-I-OWN EMPIRE VAULT -->
     <div class="section" id="tab-empire">
-      <div class="kpi-grid">
-        <div class="kpi"><div class="kpi-v" id="ePub">0</div><div class="kpi-l">🌐 Public Own</div></div>
-        <div class="kpi"><div class="kpi-v" id="ePriv">0</div><div class="kpi-l">🔒 Private Own</div></div>
-        <div class="kpi"><div class="kpi-v" id="eLeft" style="color:var(--red);">0</div><div class="kpi-l">👻 Left Owned</div></div>
+      <div class="kpi-grid" style="grid-template-columns:repeat(4,1fr);">
+        <div class="kpi"><div class="kpi-v" id="ePub">0</div><div class="kpi-l">🌐 Pub Own</div></div>
+        <div class="kpi"><div class="kpi-v" id="ePriv">0</div><div class="kpi-l">🔒 Priv Own</div></div>
+        <div class="kpi"><div class="kpi-v" id="eInact" style="color:var(--amber);">0</div><div class="kpi-l">🗃️ Inactive</div></div>
+        <div class="kpi"><div class="kpi-v" id="eLeft" style="color:var(--red);">0</div><div class="kpi-l">👻 Left Own</div></div>
       </div>
       <div class="card">
         <div class="card-h">
@@ -340,7 +341,8 @@
         </div>
         <div class="chip-row" id="empireFilters" style="margin-bottom:10px;">
           <button class="btn sm" data-ef="all" onclick="setEmpireFilter('all', this)">All</button>
-          <button class="btn ghost sm" data-ef="left" onclick="setEmpireFilter('left', this)">👻 Left / Inactive</button>
+          <button class="btn ghost sm" data-ef="left" onclick="setEmpireFilter('left', this)">👻 Left</button>
+          <button class="btn ghost sm" data-ef="inact" onclick="setEmpireFilter('inact', this)">🗃️ Inactive</button>
           <button class="btn ghost sm" data-ef="pub" onclick="setEmpireFilter('pub', this)">🌐 Public</button>
           <button class="btn ghost sm" data-ef="priv" onclick="setEmpireFilter('priv', this)">🔒 Private</button>
           <button class="btn ghost sm" data-ef="admin" onclick="setEmpireFilter('admin', this)">🛡️ Admined</button>
@@ -522,7 +524,13 @@
 
       const histHtml = `
         <div class="card">
-          <div class="card-h"><span>🕰️ SangMata+ Change History (${hist.length})</span><button class="btn ghost sm" onclick="toggleWebWatch()">👁️ Watch Live</button></div>
+          <div class="card-h">
+            <span>🕰️ SangMata+ Change History (${hist.length})</span>
+            <span class="chip-row" style="margin:0;">
+              <button class="btn ghost sm" onclick="runDeepHistory()">🔍 Archive</button>
+              <button class="btn ghost sm" onclick="toggleWebWatch()">👁️ Watch</button>
+            </span>
+          </div>
           <p style="font-size:11.5px; color:var(--muted); margin-bottom:8px;">First Seen: <b class="mono">${esc(fsStr)}</b> · Checks: <b>${esc(d.lookup_count || 1)}</b></p>
           <table class="kv-table" style="margin-bottom:8px;">
             <tr><th colspan="2" style="color:var(--accent);">🪪 Name History (${nameCh.length})</th></tr>
@@ -533,6 +541,7 @@
             ${renderHistRows(userCh, d.username ? "@" + d.username : "No username")}
           </table>
           ${otherCh.length ? `<table class="kv-table" style="margin-top:8px;"><tr><th colspan="2" style="color:var(--accent);">📝 Bio / PFP / Status (${otherCh.length})</th></tr>${otherCh.slice(0,8).map(h=>`<tr><th>${esc(h.field_name)}</th><td>${esc(h.old_value||"∅")} ➔ <b>${esc(h.new_value||"∅")}</b></td></tr>`).join("")}</table>` : ""}
+          <div id="deepHistBox" style="margin-top:8px;"></div>
         </div>`;
 
       document.getElementById("lookupResult").innerHTML = `
@@ -611,6 +620,31 @@
         });
         if (res.ok) toast("👁️ SangMata+ Live Watch Activated!");
       } catch (e) { toast(e.message); }
+    }
+
+    async function runDeepHistory() {
+      const d = window._lastIntel;
+      const box = document.getElementById("deepHistBox");
+      if (!d || !box) return;
+      box.innerHTML = `<span style="font-size:11.5px; color:var(--muted);">🔍 Checking live Telegram + PFP Timeline + Archive Mentions (Zero Quota)…</span>`;
+      try {
+        const tgt = encodeURIComponent(d.username || d.entity_id || d.query || "");
+        const res = await api(`/api/intel/history/deep/${tgt}`);
+        if (!res.ok) { box.innerHTML = ""; return toast(res.error || "Scan failed"); }
+        const parts = [];
+        if (res.pfp_timeline?.length) {
+          parts.push(`<table class="kv-table"><tr><th colspan="2" style="color:var(--accent);">🖼️ PFP Upload Timeline (${res.pfp_timeline.length})</th></tr>${res.pfp_timeline.slice(0,8).map(p=>`<tr><th>#${p.index}</th><td class="mono">${new Date(p.date*1000).toLocaleDateString()} (${p.is_video?"Video":"Photo"})</td></tr>`).join("")}</table>`);
+        }
+        if (res.archive_mentions?.length) {
+          parts.push(`<table class="kv-table" style="margin-top:6px;"><tr><th colspan="2" style="color:var(--accent);">📜 Archive Mentions (${res.archive_mentions.length})</th></tr>${res.archive_mentions.slice(0,8).map(a=>`<tr><th>${esc(a.field)}</th><td><b>${esc(a.value)}</b> <small style="color:var(--muted);">(${esc(a.chat)})</small></td></tr>`).join("")}</table>`);
+        }
+        box.innerHTML = parts.join("") || `<span style="font-size:11.5px; color:var(--muted);">✅ Live state up-to-date. Watchlist &amp; MTProto stream active.</span>`;
+        if (res.new_changes?.length) {
+          LOOKUP_CACHE.clear();
+          renderDossier(res.intel, res.history || []);
+          toast(`🔔 Detected ${res.new_changes.length} new changes!`);
+        }
+      } catch (e) { box.innerHTML = ""; toast(e.message); }
     }
 
     function exportLast(fmt) {
@@ -749,6 +783,7 @@
         EMPIRE_DATA = res;
         document.getElementById("ePub").textContent = res.summary?.public_owned || 0;
         document.getElementById("ePriv").textContent = res.summary?.private_owned || 0;
+        document.getElementById("eInact").textContent = res.summary?.inactive_owned || 0;
         document.getElementById("eLeft").textContent = res.summary?.left_owned || 0;
         renderEmpire();
       } catch (e) { toast(e.message); }
@@ -760,6 +795,10 @@
         const res = await api("/api/owner/whatiown/takeout", { method: "POST" });
         if (!res.ok) return toast(res.error || "Takeout failed");
         EMPIRE_DATA = res;
+        document.getElementById("ePub").textContent = res.summary?.public_owned || 0;
+        document.getElementById("ePriv").textContent = res.summary?.private_owned || 0;
+        document.getElementById("eInact").textContent = res.summary?.inactive_owned || 0;
+        document.getElementById("eLeft").textContent = res.summary?.left_owned || 0;
         renderEmpire();
         toast("👻 Takeout Left Scan complete!");
       } catch (e) { toast(e.message); }
@@ -768,7 +807,10 @@
     async function rejoinOwned(chatId) {
       try {
         const res = await api("/api/owner/whatiown/rejoin", { method: "POST", body: JSON.stringify({ chat_id: chatId }) });
-        if (!res.ok) return toast(res.error || "Could not rejoin");
+        if (!res.ok) {
+          if (res.dead) { toast("⚠️ Channel no longer exists — hiding!"); return loadEmpire(false); }
+          return toast(res.error || "Could not rejoin");
+        }
         toast("🟢 Rejoined channel! Rescanning…");
         loadEmpire(true);
       } catch (e) { toast(e.message); }
@@ -787,6 +829,7 @@
       const map = {
         all: EMPIRE_DATA.items || [],
         left: EMPIRE_DATA.left_owned || [],
+        inact: EMPIRE_DATA.inactive_owned || [],
         pub: EMPIRE_DATA.public_owned || [],
         priv: EMPIRE_DATA.private_owned || [],
         admin: EMPIRE_DATA.admined || [],

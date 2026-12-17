@@ -316,14 +316,28 @@ class IntelligenceService:
         intel: dict[str, Any] | None = None
         bot_chat: dict[str, Any] = {}
 
-        # 1. Try MTProto Hybrid Engine first (rich metadata, skip redundant getChat if it succeeds)
+        # 1. Try MTProto Hybrid Engine first (bypass stale cache whenever fallback_hint shows newer name/username!)
         if self.mtproto.enabled:
             intel = await self.mtproto.inspect_peer(mtproto_target, bypass_cache=force_refresh)
+            if intel and fallback_hint and not force_refresh:
+                h_name = (fallback_hint.get("full_name") or "").strip()
+                h_un = (fallback_hint.get("username") or "").lstrip("@")
+                c_name = (intel.get("full_name") or "").strip()
+                c_un = (intel.get("username") or "").lstrip("@")
+                if (h_name and h_name != c_name and not h_name.startswith("User ")) or (h_un != c_un and ("username" in fallback_hint)):
+                    fresh = await self.mtproto.inspect_peer(mtproto_target, bypass_cache=True)
+                    if fresh:
+                        intel = fresh
             # If numeric ID failed and hint didn't have username, check cached snapshot for a known @username
             if intel is None and isinstance(mtproto_target, int):
                 prev_snap = await self.db.get_snapshot(entity_id=mtproto_target)
                 if prev_snap and prev_snap.get("username"):
                     intel = await self.mtproto.inspect_peer(prev_snap["username"], bypass_cache=force_refresh)
+            # If lookup by OLD @username failed (user renamed username!), resolve entity_id from history & re-inspect live!
+            if intel is None and isinstance(mtproto_target, str) and not mtproto_target.lstrip("-").isdigit():
+                old_eid = await self.db.resolve_entity_id_by_old_username(mtproto_target)
+                if old_eid:
+                    intel = await self.mtproto.inspect_peer(old_eid, bypass_cache=True)
 
         # 2. Fallback to Bot API getChat ONLY if MTProto couldn't resolve it (saves 200-400ms!)
         if intel is None:
@@ -335,6 +349,12 @@ class IntelligenceService:
             bot_chat = await self.bot_api.call("getChat", {"chat_id": bot_arg})
             if bot_chat.get("ok"):
                 intel = await self._intel_from_bot_api(bot_chat["result"])
+
+        # 4pre. Also try historic entity_id lookup by old username before snapshot fallback
+        if intel is None and isinstance(mtproto_target, str) and not mtproto_target.lstrip("-").isdigit():
+            old_eid = await self.db.resolve_entity_id_by_old_username(mtproto_target)
+            if old_eid:
+                hint_eid = old_eid
 
         # 3. Merge Shared Picker / Forward / Contact fallback_hint (decodes DC ID from shared photo too!)
         if intel is None and fallback_hint:

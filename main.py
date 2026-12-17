@@ -26,15 +26,61 @@ ASSETS_DIR = (WEB_DIR / "assets").resolve()
 settings: Settings = load_settings()
 db = Database(database_url=settings.database_url)
 bot_api = BotApiClient(settings.bot_token)
-mtproto = MtprotoBridge(settings.api_id, settings.api_hash, settings.session_string, cache_ttl=settings.cache_ttl_sec)
+mtproto = MtprotoBridge(settings.api_id, settings.api_hash, settings.session_string, cache_ttl=min(20, settings.cache_ttl_sec))
 intel_service = IntelligenceService(bot_api, mtproto, db)
 router: BotRouter | None = None
+
+
+async def _notify_watchers_if_changed(eid: int, changes: list[dict[str, Any]], label_name: str = "") -> None:
+    if not changes:
+        return
+    try:
+        if not await db.is_watched(entity_id=eid):
+            return
+        peers = await db.list_watched_peers(limit=30)
+        targets = [p for p in peers if p.get("entity_id") == eid and p.get("notify")]
+        if not targets:
+            return
+        title_s = _esc(label_name or targets[0].get("full_name") or str(eid))
+        chg_rows = "".join(
+            f"<tr><td><b>{_esc(c['field'])}</b></td><td>{_esc(c['old'] or '∅')} ➔ <b>{_esc(c['new'] or '∅')}</b></td></tr>"
+            for c in changes
+        )
+        rich = f"<h3>🔔 Live Update Detected · {title_s}</h3><p>🆔 <code>{eid}</code></p><table bordered striped compact><tr><th>Field</th><th>Change</th></tr>{chg_rows}</table>"
+        fb = f"🔔 <b>Live Change Detected: {title_s}</b> (<code>{eid}</code>)\n" + "\n".join(
+            f"• <b>{_esc(c['field'])}</b>: {_esc(c['old'] or '∅')} ➔ <b>{_esc(c['new'] or '∅')}</b>"
+            for c in changes
+        )
+        for wp in targets:
+            await bot_api.send_rich_message(wp["watcher_id"], rich, fb)
+    except Exception as e:
+        print(f"[LiveWatcher] alert err: {e}")
+
+
+async def _on_mtproto_peer_obs(eid: int, etype: str, full_name: str, username: str) -> None:
+    changes = await db.record_passive_observation(eid, etype, full_name, username)
+    if changes:
+        mtproto.invalidate_peer(eid)
+        await _notify_watchers_if_changed(eid, changes, full_name)
+
+
+async def _on_mtproto_batch_obs(peers: list[tuple[int, str, str, str]]) -> None:
+    try:
+        changed_list = await db.sync_passive_batch(peers)
+        for eid, changes in changed_list:
+            mtproto.invalidate_peer(eid)
+            await _notify_watchers_if_changed(eid, changes)
+        if changed_list:
+            print(f"[WarmupDiff] Caught {len(changed_list)} offline peer changes!")
+    except Exception as e:
+        print(f"[WarmupDiff] error: {e}")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global router
     await db.init()
+    mtproto.set_observation_callbacks(on_peer_obs=_on_mtproto_peer_obs, on_batch_obs=_on_mtproto_batch_obs)
     bot_username = "GalacticIntel_bot"
     if settings.bot_token:
         me = await bot_api.call("getMe")
@@ -45,7 +91,15 @@ async def lifespan(app: FastAPI):
             await bot_api.call("setWebhook", {
                 "url": wh_url,
                 "secret_token": settings.webhook_secret,
-                "allowed_updates": ["message", "callback_query", "inline_query"],
+                "allowed_updates": [
+                    "message",
+                    "edited_message",
+                    "channel_post",
+                    "chat_member",
+                    "my_chat_member",
+                    "callback_query",
+                    "inline_query",
+                ],
                 "drop_pending_updates": False,
             })
             await bot_api.call("setChatMenuButton", {
@@ -81,7 +135,7 @@ async def _sangmata_watch_loop() -> None:
                 _ = now
                 import time as _t
                 for wp in peers:
-                    if _t.time() - float(wp.get("last_checked_at") or 0) < 850:
+                    if _t.time() - float(wp.get("last_checked_at") or 0) < 170:
                         continue
                     target = wp.get("username") or wp.get("entity_id")
                     if not target:
@@ -104,12 +158,12 @@ async def _sangmata_watch_loop() -> None:
                             for c in res["new_changes"]
                         )
                         await bot_api.send_rich_message(wp["watcher_id"], rich, fb)
-                    await asyncio.sleep(2.5)
+                    await asyncio.sleep(2.0)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 print(f"[Watcher] cycle error: {e}")
-            await asyncio.sleep(900)
+            await asyncio.sleep(180)
     except asyncio.CancelledError:
         return
 
@@ -242,6 +296,27 @@ async def intel_lookup(req: LookupReq, user: dict[str, Any] = Depends(require_tg
         raise HTTPException(status_code=403, detail=f"Banned: {reason or 'Policy violation'}")
     await db.touch_user(uid, user.get("first_name", ""), user.get("username", ""), inc_lookup=True)
     return await intel_service.lookup(req.target, actor_id=uid, force_refresh=req.force_refresh)
+
+
+@app.get("/api/intel/history/deep/{target}")
+async def intel_history_deep(target: str, user: dict[str, Any] = Depends(require_tg_user)):
+    uid = int(user["id"])
+    banned, reason = await db.is_user_banned(uid)
+    if banned and uid not in settings.admin_ids:
+        raise HTTPException(status_code=403, detail=f"Banned: {reason or 'Policy violation'}")
+    res = await intel_service.lookup(target, actor_id=uid, force_refresh=True)
+    if not res.get("ok"):
+        return res
+    d = res["intel"]
+    eid = d.get("entity_id")
+    t_arg = (d.get("username") or "").lstrip("@") or eid
+    pfp_tl, arch_hits = await asyncio.gather(
+        mtproto.get_pfp_timeline(t_arg) if (mtproto.enabled and int(d.get("pfp_count") or 0) > 0) else asyncio.sleep(0, result=[]),
+        mtproto.search_archive_mentions(eid, d.get("all_usernames")) if (mtproto.enabled and eid) else asyncio.sleep(0, result=[]),
+    )
+    res["pfp_timeline"] = pfp_tl
+    res["archive_mentions"] = arch_hits
+    return res
 
 
 @app.post("/api/intel/compare")
