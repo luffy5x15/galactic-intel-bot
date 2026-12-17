@@ -294,7 +294,7 @@ def run_tests():
                         "text": "/whatiown",
                     },
                 })
-                owner_msg = [p for m, p in captured_calls if m == "sendRichMessage"][-1]
+                owner_msg = [p for m, p in captured_calls if m in ("sendRichMessage", "editMessageText")][-1]
                 assert "Left Private Ch" in owner_msg["rich_message"]["html"] and "Galactic What I Own" in owner_msg["rich_message"]["html"]
             finally:
                 app_main.mtproto.scan_ownership = orig_scan_own

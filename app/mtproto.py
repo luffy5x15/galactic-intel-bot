@@ -126,6 +126,7 @@ class MtprotoBridge:
         self._own_cache: tuple[float, dict[str, Any]] | None = None
         self._channel_hashes: dict[int, int] = {}
         self._takeout_left_raw: list[Any] = []
+        self._prefetch_inflight: set[tuple[str, int]] = set()
 
     async def _ensure_client(self) -> Client | None:
         if not self.enabled:
@@ -182,6 +183,9 @@ class MtprotoBridge:
                     count += c_cnt
                 self._last_warm_ts = time.time()
                 print(f"[MTProto] Warmed peer cache ({d_cnt} dialogs, {c_cnt} contacts)")
+                # Pre-warm ownership & left-channel vault silently if not cached yet
+                if not self._own_cache:
+                    asyncio.create_task(self.scan_ownership())
             except Exception as e:
                 print(f"[MTProto] Warmup error: {e}")
             return count
@@ -564,12 +568,11 @@ class MtprotoBridge:
             if isinstance(res, io.BytesIO):
                 res.close()
 
-    async def _get_pfp_meta_list(self, target: int | str, min_count: int = 25) -> list[tuple[str, bool]]:
+    async def _get_pfp_meta_list(self, target: int | str, min_count: int = 25) -> list[tuple[str, str, bool]]:
         norm_key = str(target).strip().lstrip("@").lower()
         now = time.time()
         hit = self._pfp_meta_cache.get(norm_key)
-        if hit and (now - hit[0]) < self.cache_ttl and (len(hit[1]) >= min_count or hit[0] > 0 and min_count <= 25):
-            # If user didn't ask past cached size, reuse immediately
+        if hit and (now - hit[0]) < self.cache_ttl:
             if min_count <= len(hit[1]) or len(hit[1]) < 25:
                 return hit[1]
 
@@ -577,7 +580,7 @@ class MtprotoBridge:
         if not client:
             return []
 
-        items: list[tuple[str, bool]] = []
+        items: list[tuple[str, str, bool]] = []
         target_arg: int | str = int(target) if isinstance(target, str) and target.strip().lstrip("-").isdigit() else target
         lim = max(25, min(200, min_count + 15))
         try:
@@ -586,7 +589,13 @@ class MtprotoBridge:
                 if not fid:
                     continue
                 is_vid = bool(getattr(photo, "video_sizes", None))
-                items.append((fid, is_vid))
+                prev_fid = fid
+                if not is_vid and (getattr(photo, "file_size", 0) or 0) > 45000:
+                    thumbs = getattr(photo, "thumbs", None) or []
+                    good = [th for th in thumbs if (getattr(th, "width", 0) or 0) >= 320 and getattr(th, "file_id", None)]
+                    if good:
+                        prev_fid = min(good, key=lambda th: getattr(th, "file_size", 999999) or 999999).file_id
+                items.append((fid, prev_fid, is_vid))
         except Exception as e:
             print(f"[MTProto] _get_pfp_meta_list({target}) err: {e}")
         if items:
@@ -595,7 +604,7 @@ class MtprotoBridge:
             self._pfp_meta_cache[norm_key] = (now, items)
         return items
 
-    async def get_pfp_at(self, target: int | str, index: int = 0) -> tuple[bytes, str, int, int] | None:
+    async def get_pfp_at(self, target: int | str, index: int = 0, fast_preview: bool = True) -> tuple[bytes, str, int, int] | None:
         """Fetch and cache a single PFP (photo or video) at zero-based index."""
         norm_key = str(target).strip().lstrip("@").lower()
         req_count = max(1, index + 2) if index >= 0 else 1
@@ -616,16 +625,17 @@ class MtprotoBridge:
         if not client:
             return None
 
-        fid, is_vid = meta_list[actual_idx]
+        full_fid, prev_fid, is_vid = meta_list[actual_idx]
+        dl_fid = prev_fid if (fast_preview and not is_vid) else full_fid
         try:
-            res = await client.download_media(fid, in_memory=True)
+            res = await client.download_media(dl_fid, in_memory=True)
             parsed = self._read_downloaded_bytes(res, default_is_vid=is_vid)
             if not parsed:
                 return None
             blob, ext = parsed
             fname = f"pfp_{actual_idx + 1}.{ext}"
-            if len(self._pfp_blob_cache) > 120:
-                oldest = sorted(self._pfp_blob_cache.items(), key=lambda kv: kv[1][0])[:40]
+            if len(self._pfp_blob_cache) > 160:
+                oldest = sorted(self._pfp_blob_cache.items(), key=lambda kv: kv[1][0])[:50]
                 for k, _ in oldest:
                     self._pfp_blob_cache.pop(k, None)
             self._pfp_blob_cache[blob_key] = (now, (blob, fname))
@@ -634,7 +644,28 @@ class MtprotoBridge:
             print(f"[MTProto] get_pfp_at({target}, {index}) err: {e}")
             return None
 
-    async def get_pfp_batch(self, target: int | str, start: int = 0, count: int = 8) -> list[tuple[bytes, str, int]]:
+    async def prefetch_neighbors(self, target: int | str, cur_idx: int, total: int) -> None:
+        """Silently warm Next & Prev PFPs in RAM so flip clicks feel instantaneous."""
+        if not self.enabled or total <= 1:
+            return
+        norm_key = str(target).strip().lstrip("@").lower()
+        neighbors = [(cur_idx + 1) % total]
+        if total > 2:
+            neighbors.append((cur_idx - 1) % total)
+        for ni in neighbors:
+            key = (norm_key, ni)
+            if key in self._prefetch_inflight:
+                continue
+            cached = self._pfp_blob_cache.get(key)
+            if cached and (time.time() - cached[0]) < self.cache_ttl:
+                continue
+            self._prefetch_inflight.add(key)
+            try:
+                await self.get_pfp_at(target, ni, fast_preview=True)
+            finally:
+                self._prefetch_inflight.discard(key)
+
+    async def get_pfp_batch(self, target: int | str, start: int = 0, count: int = 8, fast_preview: bool = False) -> list[tuple[bytes, str, int]]:
         """Download up to `count` PFPs in parallel for native slideshow / album view."""
         meta_list = await self._get_pfp_meta_list(target, min_count=start + count)
         if not meta_list:
@@ -642,7 +673,7 @@ class MtprotoBridge:
         total = len(meta_list)
         take = min(count, total)
         indices = [(start + i) % total for i in range(take)]
-        fetched = await asyncio.gather(*(self.get_pfp_at(target, idx) for idx in indices), return_exceptions=True)
+        fetched = await asyncio.gather(*(self.get_pfp_at(target, idx, fast_preview=fast_preview) for idx in indices), return_exceptions=True)
         out: list[tuple[bytes, str, int]] = []
         for item in fetched:
             if isinstance(item, tuple) and len(item) == 4:

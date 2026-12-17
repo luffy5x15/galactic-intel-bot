@@ -458,9 +458,19 @@
       runLookup();
     }
 
+    const LOOKUP_CACHE = new Map();
+
     async function runLookup(force = false) {
       const inp = document.getElementById("lookupInput").value.trim();
       if (!inp) return toast("Enter @username, ID, link, or +phone");
+      const key = inp.toLowerCase();
+      if (!force && LOOKUP_CACHE.has(key)) {
+        const hit = LOOKUP_CACHE.get(key);
+        if ((Date.now() - hit.ts) < 120000) {
+          renderDossier(hit.res.intel, hit.res.history || []);
+          return;
+        }
+      }
       const btn = document.getElementById("lookupBtn");
       btn.disabled = true; btn.textContent = "…";
       try {
@@ -472,6 +482,7 @@
           document.getElementById("lookupResult").innerHTML = `<div class="card"><span class="badge red">Not Found</span> <span style="font-size:13px;">${esc(res.error)}</span></div>`;
           return;
         }
+        LOOKUP_CACHE.set(key, { ts: Date.now(), res });
         renderDossier(res.intel, res.history || []);
       } catch (e) {
         toast(e.message);
@@ -572,11 +583,15 @@
       if (total <= 1) return;
       window._pfpIdx = ((window._pfpIdx || 0) + delta + total) % total;
       const target = encodeURIComponent(d.username || d.entity_id || "");
-      const url = `/api/intel/pfp/${target}?idx=${window._pfpIdx}&init_data=${encodeURIComponent(getInitData())}`;
+      const qInit = encodeURIComponent(getInitData());
+      const url = `/api/intel/pfp/${target}?idx=${window._pfpIdx}&init_data=${qInit}`;
       const box = document.getElementById("webPfpBox");
       if (box) box.innerHTML = `<img src="${url}" onerror="this.src='/assets/avatar.webp'" />`;
       const cnt = document.getElementById("webPfpCounter");
       if (cnt) cnt.textContent = `${window._pfpIdx + 1} / ${total}`;
+      // Silently preload next PFP so repeated taps switch instantly
+      const nextI = (window._pfpIdx + (delta >= 0 ? 1 : -1) + total) % total;
+      new Image().src = `/api/intel/pfp/${target}?idx=${nextI}&init_data=${qInit}`;
     }
 
     async function toggleWebWatch() {
@@ -836,7 +851,11 @@
         document.getElementById("hdrBadge").textContent = ME.is_owner ? "👑 Owner" : (ME.is_admin ? "🛡️ Admin" : "🌌 Explorer");
         document.getElementById("engineBadge").textContent = ME.mtproto_enabled ? "Bot API 10.5 + MTProto" : "Bot API 10.5";
         if (ME.is_admin) document.getElementById("adminTabBtn").style.display = "flex";
-        if (ME.is_owner) document.getElementById("empireTabBtn").style.display = "flex";
+        if (ME.is_owner) {
+          document.getElementById("empireTabBtn").style.display = "flex";
+          // Silent background preload of Owner's Empire Vault so tab switch is instant
+          setTimeout(() => { if (!EMPIRE_DATA) loadEmpire(false); }, 350);
+        }
 
         const qs = new URLSearchParams(location.search);
         if (qs.get("tab") === "admin" && ME.is_admin) switchTab("admin");

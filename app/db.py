@@ -202,6 +202,9 @@ class Database:
         self._ban_cache: dict[int, tuple[float, tuple[bool, str]]] = {}
         self._touch_cache: dict[int, float] = {}
         self._passive_mem: dict[int, tuple[str, str, float]] = {}
+        self._watched_cache: tuple[float, set[int], set[str]] | None = None
+        self._snap_mem: dict[str, dict[str, Any]] = {}
+        self._hist_mem: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
     async def init(self) -> None:
         if self.is_pg:
@@ -416,18 +419,25 @@ class Database:
         phone = intel.get("phone_number") or ""
         dc_id = intel.get("dc_id")
 
-        prev = await self._fetchone("SELECT * FROM entity_snapshots WHERE entity_key = ?", ekey)
+        prev_data: dict[str, Any] | None = self._snap_mem.get(ekey)
+        prev_row: dict[str, Any] | None = None
+        if prev_data is None:
+            prev_row = await self._fetchone("SELECT * FROM entity_snapshots WHERE entity_key = ?", ekey)
+            if prev_row:
+                try:
+                    prev_data = json.loads(prev_row["snapshot_json"])
+                    prev_data["lookup_count"] = prev_row.get("lookup_count") or 1
+                    prev_data["updated_at"] = prev_row.get("updated_at") or now
+                except Exception:
+                    prev_data = {}
+
         changes: list[dict[str, Any]] = []
         lookup_count = 1
         first_seen_ts = now
 
-        if prev:
-            lookup_count = int(prev.get("lookup_count") or 1) + 1
-            try:
-                prev_data = json.loads(prev["snapshot_json"])
-            except Exception:
-                prev_data = {}
-            first_seen_ts = float(prev_data.get("first_seen_ts") or prev.get("updated_at") or now)
+        if prev_data is not None:
+            lookup_count = int(prev_data.get("lookup_count") or 1) + 1
+            first_seen_ts = float(prev_data.get("first_seen_ts") or prev_data.get("updated_at") or now)
 
             if track_history:
                 prev_extras = ", ".join(f"@{u}" for u in (prev_data.get("all_usernames") or [])[1:])
@@ -458,6 +468,9 @@ class Database:
         intel["lookup_count"] = lookup_count
         if eid:
             self._passive_mem[int(eid)] = (title, username, now)
+        if len(self._snap_mem) > 600:
+            self._snap_mem.clear()
+        self._snap_mem[ekey] = dict(intel, updated_at=now)
         snap_json = json.dumps(intel, ensure_ascii=False)
         if self.is_pg:
             await self._exec(
@@ -475,7 +488,11 @@ class Database:
                 ekey, eid, etype, title, username, phone, dc_id, lookup_count, snap_json, now,
             )
 
-        history = await self.get_history(entity_id=eid, entity_key=ekey, limit=40)
+        if changes or ekey not in self._hist_mem:
+            history = await self.get_history(entity_id=eid, entity_key=ekey, limit=40)
+            self._hist_mem[ekey] = (now, history)
+        else:
+            history = self._hist_mem[ekey][1]
         return {
             "entity_key": ekey,
             "lookup_count": lookup_count,
@@ -552,6 +569,8 @@ class Database:
                 )
 
         if changes:
+            self._snap_mem.pop(prev["entity_key"], None)
+            self._hist_mem.pop(prev["entity_key"], None)
             prev_data["full_name"] = name_clean
             prev_data["title"] = name_clean
             prev_data["username"] = uname or None
@@ -584,22 +603,27 @@ class Database:
                 "INSERT OR REPLACE INTO watched_peers (target_key, entity_id, username, entity_type, full_name, watcher_id, notify, added_at, last_checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 target_key, entity_id, un, entity_type, full_name, watcher_id, nval, now, now,
             )
+        self._watched_cache = None
 
     async def unwatch_peer(self, entity_id: int | None = None, target_key: str = "") -> None:
         if entity_id:
             await self._exec("DELETE FROM watched_peers WHERE entity_id = ?", entity_id)
         if target_key:
             await self._exec("DELETE FROM watched_peers WHERE target_key = ?", target_key)
+        self._watched_cache = None
 
     async def is_watched(self, entity_id: int | None = None, target_key: str = "") -> bool:
-        if entity_id:
-            row = await self._fetchone("SELECT target_key FROM watched_peers WHERE entity_id = ?", entity_id)
-            if row:
-                return True
-        if target_key:
-            row = await self._fetchone("SELECT target_key FROM watched_peers WHERE target_key = ?", target_key)
-            if row:
-                return True
+        now = time.time()
+        if not self._watched_cache or (now - self._watched_cache[0]) >= 30.0:
+            rows = await self._fetchall("SELECT target_key, entity_id FROM watched_peers")
+            eids = {int(r["entity_id"]) for r in rows if r.get("entity_id")}
+            tkeys = {str(r["target_key"]) for r in rows if r.get("target_key")}
+            self._watched_cache = (now, eids, tkeys)
+        _, eids, tkeys = self._watched_cache
+        if entity_id and int(entity_id) in eids:
+            return True
+        if target_key and target_key in tkeys:
+            return True
         return False
 
     async def list_watched_peers(self, limit: int = 30) -> list[dict[str, Any]]:

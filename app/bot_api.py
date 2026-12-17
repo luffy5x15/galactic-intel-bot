@@ -2,15 +2,31 @@ import json
 from typing import Any
 import httpx
 
+try:
+    import h2 as _h2  # noqa: F401
+    _HAS_H2 = True
+except ImportError:
+    _HAS_H2 = False
+
 
 class BotApiClient:
-    """Async Telegram Bot API 10.5 client with connection reuse and Rich HTML fallback."""
+    """Async Telegram Bot API 10.5 client with HTTP/2 keep-alive & Rich HTML fallback."""
 
     def __init__(self, token: str):
         self.token = token
         self.base_url = f"https://api.telegram.org/bot{token}"
         self.file_url = f"https://api.telegram.org/file/bot{token}"
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0))
+        self._client = httpx.AsyncClient(
+            http2=_HAS_H2,
+            limits=httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=60.0),
+            timeout=httpx.Timeout(20.0, connect=10.0),
+        )
+
+    async def send_chat_action(self, chat_id: int | str, action: str = "typing", message_thread_id: int | None = None) -> None:
+        try:
+            await self.call("sendChatAction", {"chat_id": chat_id, "action": action, "message_thread_id": message_thread_id})
+        except Exception:
+            pass
 
     async def close(self) -> None:
         await self._client.aclose()

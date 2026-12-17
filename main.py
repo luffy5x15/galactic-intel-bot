@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -125,6 +126,7 @@ allowed_origins = ["https://web.telegram.org"]
 if settings.public_url:
     allowed_origins.append(settings.public_url)
 
+app.add_middleware(GZipMiddleware, minimum_size=700)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,

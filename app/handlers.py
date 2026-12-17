@@ -46,6 +46,16 @@ class BotRouter:
         self._assets_dir = Path(__file__).resolve().parent.parent / "web" / "assets"
         self._cached_hero_fid: str | None = None
         self._cached_hero_tag: str = ""
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def _bg(self, coro: Any) -> None:
+        """Schedule non-blocking housekeeping without losing unhandled exceptions."""
+        try:
+            task = asyncio.create_task(coro)
+            self._bg_tasks.add(task)
+            task.add_done_callback(lambda t: (self._bg_tasks.discard(t), t.exception() if not t.cancelled() else None))
+        except Exception:
+            pass
 
     async def handle_update(self, upd: dict[str, Any]) -> None:
         if "message" in upd:
@@ -59,8 +69,9 @@ class BotRouter:
         self,
         data: dict[str, Any],
         pfp_idx: int = 0,
+        timeout_sec: float = 0.95,
     ) -> tuple[list[tuple[str, bytes, str, str]] | None, str, int, int]:
-        """Resolve one profile photo/video (for inline display or ◀️/▶️ flipping)."""
+        """Resolve one profile photo/video (fast preview for inline display or ◀️/▶️ flipping)."""
         eid = data.get("entity_id")
         un = (data.get("username") or "").lstrip("@")
         target_arg: str | int = un or eid
@@ -75,14 +86,22 @@ class BotRouter:
 
         if self.mtproto.enabled:
             try:
-                got = await asyncio.wait_for(self.mtproto.get_pfp_at(target_arg, pfp_idx), timeout=8.0)
+                got = await asyncio.wait_for(self.mtproto.get_pfp_at(target_arg, pfp_idx, fast_preview=True), timeout=timeout_sec)
                 if got:
                     blob, fname, actual_idx, got_total = got
                     total = max(pfp_count, got_total)
+            except asyncio.TimeoutError:
+                pass
             except Exception as e:
                 print(f"[PFP] inline mtproto fetch err: {e}")
 
-        if not blob and isinstance(eid, int) and eid > 0 and data.get("entity_type") in ("user", "bot"):
+        if not blob and pfp_idx == 0 and data.get("shared_photo_file_id"):
+            dl = await self.bot_api.download_file_by_id(data["shared_photo_file_id"])
+            if dl:
+                blob = dl[0]
+                fname = "pfp.jpg"
+
+        if not blob and isinstance(eid, int) and eid > 0 and data.get("entity_type") in ("user", "bot") and not self.mtproto.enabled:
             ph = await self.bot_api.call("getUserProfilePhotos", {"user_id": eid, "offset": max(0, pfp_idx), "limit": 1})
             ph_res = ph.get("result")
             if ph.get("ok") and isinstance(ph_res, dict) and ph_res.get("photos"):
@@ -93,17 +112,38 @@ class BotRouter:
                     blob = dl[0]
                     fname = "pfp.mp4" if dl[1] == "video/mp4" else "pfp.jpg"
 
-        if not blob and pfp_idx == 0 and data.get("shared_photo_file_id"):
-            dl = await self.bot_api.download_file_by_id(data["shared_photo_file_id"])
-            if dl:
-                blob = dl[0]
-                fname = "pfp.jpg"
-
         if not blob:
             return None, "", 0, total
 
         kind = "video" if fname.endswith(".mp4") else "photo"
         return [("pfp0", blob, fname, kind)], kind, actual_idx, total
+
+    async def _upgrade_card_with_pfp(
+        self,
+        chat_id: int,
+        message_id: int,
+        res: dict[str, Any],
+        is_group: bool,
+        pfp_idx: int,
+        watched: bool,
+    ) -> None:
+        """Background progressive PFP attachment when cross-DC download exceeded 950ms."""
+        data = res["intel"]
+        media_items, mkind, actual_idx, total = await self._resolve_single_pfp(data, pfp_idx, timeout_sec=8.5)
+        if not media_items:
+            return
+        rich = render_intel_rich_html(
+            data, res.get("history"), res.get("new_changes"), self.bot_username,
+            media_kind=mkind, pfp_idx=actual_idx, pfp_total=total,
+        )
+        markup = build_intel_inline_markup(
+            data, public_url="" if is_group else self.settings.public_url,
+            include_actions=True, pfp_idx=actual_idx, pfp_total=total, is_watched=watched,
+        )
+        await self.bot_api.edit_rich_message(chat_id, message_id, rich, reply_markup=markup, media_items=media_items)
+        target_arg = (data.get("username") or "").lstrip("@") or data.get("entity_id")
+        if total > 1 and target_arg:
+            self._bg(self.mtproto.prefetch_neighbors(target_arg, actual_idx, total))
 
     async def _send_intel_card(
         self,
@@ -134,8 +174,11 @@ class BotRouter:
 
         data = res["intel"]
         eid = data.get("entity_id")
-        media_items, mkind, actual_idx, total = await self._resolve_single_pfp(data, pfp_idx)
-        watched = await self.db.is_watched(entity_id=eid) if eid else False
+        pfp_count = int(data.get("pfp_count") or 0)
+        (media_items, mkind, actual_idx, total), watched = await asyncio.gather(
+            self._resolve_single_pfp(data, pfp_idx, timeout_sec=0.95),
+            self.db.is_watched(entity_id=eid) if eid else asyncio.sleep(0, result=False),
+        )
 
         rich = render_intel_rich_html(
             data,
@@ -158,9 +201,9 @@ class BotRouter:
             include_actions=True,
             pfp_idx=actual_idx,
             pfp_total=total,
-            is_watched=watched,
+            is_watched=bool(watched),
         )
-        await self.bot_api.send_rich_message(
+        sent = await self.bot_api.send_rich_message(
             chat_id=chat_id,
             html_body=rich,
             fallback_html=fallback,
@@ -171,6 +214,13 @@ class BotRouter:
             media_items=media_items,
             html_no_media=rich_no_media,
         )
+        target_arg = (data.get("username") or "").lstrip("@") or eid
+        if media_items and total > 1 and target_arg and self.mtproto.enabled:
+            self._bg(self.mtproto.prefetch_neighbors(target_arg, actual_idx, total))
+        elif not media_items and pfp_count > 0 and self.mtproto.enabled and not ephemeral_params:
+            sent_mid = (sent.get("result") or {}).get("message_id")
+            if sent_mid:
+                self._bg(self._upgrade_card_with_pfp(chat_id, sent_mid, res, is_group, pfp_idx, bool(watched)))
 
     async def _passive_track_msg_peers(self, msg: dict[str, Any]) -> None:
         """Record passive Name/Username changes from message sender, replies & forwards (0ms when unchanged)."""
@@ -206,9 +256,11 @@ class BotRouter:
         if not chat_id or not uid:
             return
 
-        await self.db.touch_user(uid, sender.get("first_name", ""), sender.get("username", ""), inc_lookup=False)
+        if is_private:
+            self._bg(self.bot_api.send_chat_action(chat_id, "typing", thread_id))
+        self._bg(self.db.touch_user(uid, sender.get("first_name", ""), sender.get("username", ""), inc_lookup=False))
         if not is_private:
-            await self.db.touch_group(chat_id, chat.get("title", ""), chat_type, chat.get("username", ""))
+            self._bg(self.db.touch_group(chat_id, chat.get("title", ""), chat_type, chat.get("username", "")))
         await self._passive_track_msg_peers(msg)
 
         banned, reason = await self.db.is_user_banned(uid)
@@ -550,7 +602,7 @@ class BotRouter:
             target = rest or rep_t or str(uid)
             if not rest and not rep_t:
                 hint = self._hint_from_tg_user(sender)
-            await self.db.touch_user(uid, inc_lookup=True)
+            self._bg(self.db.touch_user(uid, inc_lookup=True))
             res = await self.intel.lookup(target, actor_id=uid, fallback_hint=hint)
             await self._send_intel_card(chat_id, res, reply_to_id=msg_id, thread_id=thread_id, ephemeral_params=ephemeral_group, is_group=not is_private)
             return
@@ -571,11 +623,11 @@ class BotRouter:
                 )
                 return
             if "my intel" in t_low:
-                await self.db.touch_user(uid, inc_lookup=True)
+                self._bg(self.db.touch_user(uid, inc_lookup=True))
                 res = await self.intel.lookup(uid, actor_id=uid, fallback_hint=self._hint_from_tg_user(sender))
                 await self._send_intel_card(chat_id, res, reply_to_id=msg_id, is_group=False)
                 return
-            await self.db.touch_user(uid, inc_lookup=True)
+            self._bg(self.db.touch_user(uid, inc_lookup=True))
             res = await self.intel.lookup(text, actor_id=uid)
             await self._send_intel_card(chat_id, res, reply_to_id=msg_id, is_group=False)
 
@@ -608,6 +660,16 @@ class BotRouter:
             await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=kb, reply_to_message_id=msg_id)
             return
 
+        # Send immediate progress message when cache is cold so user sees instant feedback
+        prog_mid = None
+        if not self.mtproto._own_cache:
+            prog = await self.bot_api.send_message(
+                chat_id,
+                "👑 <b>Scanning Public, Private, Left &amp; Admined Chats…</b>",
+                reply_to_message_id=msg_id,
+            )
+            prog_mid = (prog.get("result") or {}).get("message_id")
+
         own = await self.mtproto.scan_ownership()
         if not own.get("ok"):
             await self.bot_api.send_message(chat_id, f"⚠️ {_esc(own.get('error'))}", reply_markup=kb, reply_to_message_id=msg_id)
@@ -615,7 +677,12 @@ class BotRouter:
         rich, fb, inline_mk = render_ownership_rich_html(
             own, filter_key=filter_key, page=0, bot_username=self.bot_username, public_url=self.settings.public_url
         )
-        await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=inline_mk, reply_to_message_id=msg_id)
+        if prog_mid:
+            ed = await self.bot_api.edit_rich_message(chat_id, prog_mid, rich, reply_markup=inline_mk)
+            if not ed.get("ok"):
+                await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=inline_mk, reply_to_message_id=msg_id)
+        else:
+            await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=inline_mk, reply_to_message_id=msg_id)
         await self.bot_api.send_message(
             chat_id,
             "🎯 <i>Optional:</i> Use the <b>Public / Private / Forum</b> picker keyboard below anytime, or tap inline filters above!",
@@ -927,16 +994,14 @@ class BotRouter:
         if action == "pfps" and len(parts) == 3:
             target_id, req_idx_s = parts[1], parts[2]
             req_idx = int(req_idx_s) if req_idx_s.lstrip("-").isdigit() else 0
+            await _ack("🖼️ Flipping PFP...")
             res = await self.intel.lookup(target_id, actor_id=uid)
             if not res.get("ok"):
-                await _ack("Entity unavailable")
                 return
             d = res["intel"]
-            media_items, mkind, actual_idx, total = await self._resolve_single_pfp(d, req_idx)
+            media_items, mkind, actual_idx, total = await self._resolve_single_pfp(d, req_idx, timeout_sec=8.5)
             if not media_items:
-                await _ack("No media at this index")
                 return
-            await _ack(f"📸 {actual_idx + 1} / {total}")
             is_w = await self.db.is_watched(entity_id=d.get("entity_id"))
             rich = render_intel_rich_html(
                 d, res.get("history"), res.get("new_changes"), self.bot_username,
@@ -947,25 +1012,26 @@ class BotRouter:
                 include_actions=True, pfp_idx=actual_idx, pfp_total=total, is_watched=is_w,
             )
             await self.bot_api.edit_rich_message(chat_id, msg.get("message_id"), rich, reply_markup=mk, media_items=media_items)
+            target_arg = (d.get("username") or "").lstrip("@") or d.get("entity_id")
+            if total > 1 and target_arg and self.mtproto.enabled:
+                self._bg(self.mtproto.prefetch_neighbors(target_arg, actual_idx, total))
             return
 
         if action == "pfpg" and len(parts) == 3:
             target_id, req_idx_s = parts[1], parts[2]
             start_i = int(req_idx_s) if req_idx_s.lstrip("-").isdigit() else 0
+            await _ack("🖼️ Loading Swipe Gallery...")
             res = await self.intel.lookup(target_id, actor_id=uid)
             if not res.get("ok"):
-                await _ack("Entity unavailable")
                 return
             d = res["intel"]
             target_arg = (d.get("username") or "").lstrip("@") or d.get("entity_id")
-            batch = await self.mtproto.get_pfp_batch(target_arg, start=start_i, count=8) if self.mtproto.enabled else []
+            batch = await self.mtproto.get_pfp_batch(target_arg, start=start_i, count=8, fast_preview=True) if self.mtproto.enabled else []
             # Slideshow works cleanest with photos; send mixed/video via album if needed
             photo_items = [(f"s{i}", b, fn, "photo") for i, (b, fn, _) in enumerate(batch) if not fn.endswith(".mp4")]
             if not photo_items:
-                await _ack("Sending album...")
                 await self._deliver_pfps(chat_id, target_arg, msg.get("message_id"))
                 return
-            await _ack(f"🖼️ Loaded {len(photo_items)} PFPs!")
             is_w = await self.db.is_watched(entity_id=d.get("entity_id"))
             total = max(int(d.get("pfp_count") or 0), len(photo_items))
             rich = render_intel_rich_html(
