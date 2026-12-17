@@ -73,7 +73,7 @@ class BotRouter:
 
         if self.mtproto.enabled:
             try:
-                got = await asyncio.wait_for(self.mtproto.get_pfp_at(target_arg, pfp_idx), timeout=2.5)
+                got = await asyncio.wait_for(self.mtproto.get_pfp_at(target_arg, pfp_idx), timeout=8.0)
                 if got:
                     blob, fname, actual_idx, got_total = got
                     total = max(pfp_count, got_total)
