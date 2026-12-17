@@ -1,3 +1,4 @@
+import json
 from typing import Any
 import httpx
 
@@ -112,6 +113,59 @@ class BotApiClient:
         data = {"chat_id": str(chat_id), "caption": caption, "parse_mode": "HTML"}
         resp = await self._client.post(f"{self.base_url}/sendPhoto", data=data, files=files)
         return resp.json()
+
+    async def send_animation(
+        self,
+        chat_id: int | str,
+        animation: bytes | str,
+        caption: str = "",
+        filename: str = "hero_welcome.mp4",
+        reply_markup: dict[str, Any] | None = None,
+        reply_to_message_id: int | None = None,
+        message_thread_id: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> dict[str, Any]:
+        """Send an animation by cached Telegram file_id (str) or raw MP4/GIF bytes."""
+        if not self.token:
+            return {"ok": False, "description": "BOT_TOKEN not configured"}
+        if isinstance(animation, str):
+            return await self.call(
+                "sendAnimation",
+                {
+                    "chat_id": chat_id,
+                    "animation": animation,
+                    "caption": caption or None,
+                    "parse_mode": "HTML" if caption else None,
+                    "reply_markup": reply_markup,
+                    "message_thread_id": message_thread_id,
+                    "reply_parameters": (
+                        {"message_id": reply_to_message_id, "allow_sending_without_reply": True}
+                        if reply_to_message_id
+                        else None
+                    ),
+                },
+            )
+        data: dict[str, Any] = {"chat_id": str(chat_id)}
+        if caption:
+            data["caption"] = caption
+            data["parse_mode"] = "HTML"
+        if width:
+            data["width"] = str(width)
+        if height:
+            data["height"] = str(height)
+        if message_thread_id:
+            data["message_thread_id"] = str(message_thread_id)
+        if reply_markup:
+            data["reply_markup"] = json.dumps(reply_markup)
+        if reply_to_message_id:
+            data["reply_parameters"] = json.dumps({"message_id": reply_to_message_id, "allow_sending_without_reply": True})
+        files = {"animation": (filename, animation, "video/mp4" if filename.endswith(".mp4") else "image/gif")}
+        resp = await self._client.post(f"{self.base_url}/sendAnimation", data=data, files=files)
+        try:
+            return resp.json()
+        except Exception:
+            return {"ok": False, "error_code": resp.status_code, "description": resp.text[:300]}
 
     async def send_media_group_bytes(self, chat_id: int | str, photos: list[tuple[bytes, str]], caption: str = "") -> dict[str, Any]:
         if len(photos) == 1:

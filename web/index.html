@@ -17,41 +17,139 @@
       --green: #10b981;
       --amber: #f59e0b;
       --red: #ef4444;
-      --border: rgba(148, 163, 184, 0.16);
+      --border: rgba(148, 163, 184, 0.18);
+      --glow: rgba(56, 189, 248, 0.25);
       --radius: 16px;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Inter, sans-serif;
       background:
-        radial-gradient(620px 320px at 85% -10%, rgba(56, 189, 248, 0.16), transparent 65%),
-        radial-gradient(500px 280px at 5% 15%, rgba(129, 140, 248, 0.12), transparent 60%),
+        radial-gradient(640px 360px at 88% -8%, rgba(56, 189, 248, 0.18), transparent 65%),
+        radial-gradient(520px 300px at 8% 12%, rgba(129, 140, 248, 0.16), transparent 60%),
         var(--bg);
       color: var(--text);
       min-height: 100vh;
       padding: 12px 12px 86px;
       line-height: 1.45;
+      overflow-x: hidden;
     }
-    .container { max-width: 820px; margin: 0 auto; }
+    #cosmosCanvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 0;
+      opacity: 0.78;
+    }
+    .container { max-width: 820px; margin: 0 auto; position: relative; z-index: 1; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    @keyframes orbitSpin { to { transform: rotate(360deg); } }
+    @keyframes cardIn {
+      from { opacity: 0; transform: translateY(8px) scale(0.99); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    @keyframes scanBeam {
+      0% { top: -8%; opacity: 0; }
+      15% { opacity: 0.6; }
+      85% { opacity: 0.6; }
+      100% { top: 108%; opacity: 0; }
+    }
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.75); }
+    }
     .hero {
-      background: linear-gradient(145deg, rgba(20, 31, 58, 0.9), rgba(11, 17, 32, 0.95));
-      border: 1px solid var(--border);
+      background: linear-gradient(145deg, rgba(16, 26, 50, 0.88), rgba(9, 14, 28, 0.94));
+      border: 1px solid rgba(56, 189, 248, 0.24);
       border-radius: 20px;
-      padding: 14px 16px;
+      padding: 12px 14px;
       margin-bottom: 12px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
+      box-shadow: 0 10px 30px rgba(2, 6, 23, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      backdrop-filter: blur(14px);
     }
     .hero-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .avatar-ring {
+      position: relative;
+      width: 46px; height: 46px; border-radius: 50%;
+      padding: 2px; flex-shrink: 0;
+      display: grid; place-items: center;
+    }
+    .avatar-ring::before {
+      content: ""; position: absolute; inset: 0; border-radius: 50%;
+      background: conic-gradient(from 0deg, var(--accent), var(--accent-2), #e879f9, var(--accent));
+      animation: orbitSpin 8s linear infinite;
+    }
     .avatar {
-      width: 42px; height: 42px; border-radius: 50%;
-      background: linear-gradient(135deg, var(--accent), var(--accent-2));
-      display: grid; place-items: center; font-weight: 800; color: #040812; overflow: hidden; flex-shrink: 0;
+      position: relative; z-index: 1;
+      width: 100%; height: 100%; border-radius: 50%;
+      background: #070b16;
+      display: grid; place-items: center; font-weight: 800; color: var(--accent); overflow: hidden;
     }
     .avatar img { width: 100%; height: 100%; object-fit: cover; }
+
+    /* Anime Observatory Showcase Banner */
+    .anime-banner {
+      position: relative;
+      border-radius: 18px;
+      overflow: hidden;
+      height: 152px;
+      margin-bottom: 12px;
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      box-shadow: 0 14px 36px rgba(2, 8, 28, 0.55);
+      background: #070b17;
+    }
+    .anime-banner-bg {
+      width: 100%; height: 100%; object-fit: cover; object-position: center 42%;
+      display: block; filter: saturate(1.12) contrast(1.04);
+      transform: scale(1.02);
+    }
+    .anime-banner::after {
+      content: ""; position: absolute; inset: 0;
+      background: linear-gradient(180deg, rgba(5, 8, 17, 0.08) 0%, rgba(5, 8, 17, 0.45) 55%, rgba(5, 8, 17, 0.94) 100%);
+    }
+    .scan-beam {
+      position: absolute; left: 0; right: 0; height: 2px; z-index: 2; pointer-events: none;
+      background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.85), rgba(167, 139, 250, 0.85), transparent);
+      box-shadow: 0 0 14px rgba(56, 189, 248, 0.8);
+      animation: scanBeam 5.5s linear infinite;
+    }
+    .anime-banner-content {
+      position: absolute; left: 12px; right: 12px; bottom: 10px; z-index: 3;
+      display: flex; align-items: flex-end; justify-content: space-between; gap: 10px;
+    }
+    .banner-mascot {
+      display: flex; align-items: center; gap: 10px; min-width: 0;
+    }
+    .banner-mascot img {
+      width: 44px; height: 44px; border-radius: 12px; object-fit: cover;
+      border: 1.5px solid rgba(56, 189, 248, 0.65);
+      box-shadow: 0 0 16px rgba(56, 189, 248, 0.35);
+      flex-shrink: 0;
+    }
+    .banner-title { font-size: 13.5px; font-weight: 800; letter-spacing: 0.02em; color: #f8fafc; }
+    .banner-sub { font-size: 11px; color: #bae6fd; opacity: 0.9; }
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 4px 9px; border-radius: 999px; font-size: 10.5px; font-weight: 700;
+      background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(56, 189, 248, 0.35); color: #7dd3fc;
+      white-space: nowrap; backdrop-filter: blur(8px);
+    }
+    .status-dot {
+      width: 7px; height: 7px; border-radius: 50%; background: var(--green);
+      box-shadow: 0 0 8px var(--green);
+      animation: pulseDot 2s ease-in-out infinite;
+    }
+    .trust-bar-wrap {
+      width: 100%; height: 6px; border-radius: 999px;
+      background: rgba(148, 163, 184, 0.16); overflow: hidden; margin-top: 8px;
+    }
+    .trust-bar-fill { height: 100%; border-radius: 999px; transition: width 0.6s ease; }
     .hero-title { font-weight: 700; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .hero-sub { font-size: 12px; color: var(--muted); }
     .badge {
@@ -70,6 +168,8 @@
       padding: 14px;
       margin-bottom: 12px;
       backdrop-filter: blur(12px);
+      animation: cardIn 0.28s ease-out;
+      box-shadow: 0 8px 24px rgba(2, 6, 23, 0.28);
     }
     .card-h { font-size: 13px; font-weight: 700; color: var(--text); margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
     .search-row { display: flex; gap: 8px; flex-wrap: wrap; }
@@ -136,10 +236,13 @@
   </style>
 </head>
 <body>
+  <canvas id="cosmosCanvas"></canvas>
   <div class="container">
     <div class="hero">
       <div class="hero-left">
-        <div class="avatar" id="hdrAvatar">G</div>
+        <div class="avatar-ring">
+          <div class="avatar" id="hdrAvatar"><img src="/assets/avatar.webp" alt="Galactic Navigator" /></div>
+        </div>
         <div style="min-width:0;">
           <div class="hero-title" id="hdrName">Galactic Intel Studio</div>
           <div class="hero-sub mono" id="hdrSub">Connecting to Telegram…</div>
@@ -155,6 +258,21 @@
 
     <!-- TAB 1: INSPECT -->
     <div class="section active" id="tab-inspect">
+      <div class="anime-banner">
+        <img class="anime-banner-bg" src="/assets/hero_banner.webp" alt="Galactic Observatory" />
+        <div class="scan-beam"></div>
+        <div class="anime-banner-content">
+          <div class="banner-mascot">
+            <img src="/assets/avatar.webp" alt="Navigator Emblem" />
+            <div style="min-width:0;">
+              <div class="banner-title">✦ CELESTIAL OBSERVATORY</div>
+              <div class="banner-sub">Hybrid MTProto · Rich HTML 10.5 · Live Diffs</div>
+            </div>
+          </div>
+          <span class="status-pill"><span class="status-dot"></span>ONLINE</span>
+        </div>
+      </div>
+
       <div class="card">
         <div class="card-h"><span>🔍 Entity Intelligence Lookup</span><span class="badge" id="engineBadge">Bot API 10.5</span></div>
         <div class="search-row">
@@ -355,6 +473,7 @@
                 ${eid ? `<button class="btn ghost sm" onclick="copyVal('${esc(eid)}')">📋 Copy ID</button>` : ""}
                 <button class="btn ghost sm" onclick="runLookup(true)">🔄</button>
               </div>
+              <div class="trust-bar-wrap"><div class="trust-bar-fill" style="width:${Math.max(4, Math.min(100, Number(risk.score || 0)))}%; background:${riskCls === "green" ? "var(--green)" : (riskCls === "amber" ? "var(--amber)" : "var(--red)")};"></div></div>
             </div>
           </div>
           <table class="kv-table">
@@ -498,8 +617,8 @@
         const name = [u.first_name, u.last_name].filter(Boolean).join(" ") || "Explorer";
         document.getElementById("hdrName").textContent = name;
         document.getElementById("hdrSub").textContent = `ID: ${u.id}${u.username ? " · @" + u.username : ""}`;
-        if (u.photo_url) document.getElementById("hdrAvatar").innerHTML = `<img src="${esc(u.photo_url)}" />`;
-        else document.getElementById("hdrAvatar").textContent = name[0].toUpperCase();
+        if (u.photo_url) document.getElementById("hdrAvatar").innerHTML = `<img src="${esc(u.photo_url)}" onerror="this.src='/assets/avatar.webp'" />`;
+        else document.getElementById("hdrAvatar").innerHTML = `<img src="/assets/avatar.webp" alt="Navigator" />`;
 
         document.getElementById("hdrBadge").textContent = ME.is_owner ? "👑 Owner" : (ME.is_admin ? "🛡️ Admin" : "🌌 Explorer");
         document.getElementById("engineBadge").textContent = ME.mtproto_enabled ? "Bot API 10.5 + MTProto" : "Bot API 10.5";
@@ -515,6 +634,59 @@
         document.getElementById("authNotice").style.display = "block";
         document.getElementById("hdrSub").textContent = e.message;
       }
+    })();
+
+    // Subtle cosmic animated starfield
+    (function startCosmos() {
+      if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+      const canvas = document.getElementById("cosmosCanvas");
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d");
+      let w = 0, h = 0, dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const stars = Array.from({ length: 46 }, () => ({
+        x: Math.random(), y: Math.random(), r: 0.6 + Math.random() * 1.4,
+        sp: 0.00018 + Math.random() * 0.00035, ph: Math.random() * Math.PI * 2,
+        hue: Math.random() > 0.35 ? "125,211,252" : "165,180,252"
+      }));
+      let meteor = null, nextMeteor = 160;
+      function resize() {
+        w = window.innerWidth; h = window.innerHeight;
+        canvas.width = w * dpr; canvas.height = h * dpr;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      window.addEventListener("resize", resize);
+      resize();
+      let tick = 0;
+      function frame() {
+        tick++;
+        ctx.clearRect(0, 0, w, h);
+        for (const s of stars) {
+          s.y -= s.sp;
+          if (s.y < -0.02) { s.y = 1.02; s.x = Math.random(); }
+          const a = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(tick * 0.03 + s.ph));
+          ctx.fillStyle = `rgba(${s.hue},${a.toFixed(2)})`;
+          ctx.beginPath();
+          ctx.arc(s.x * w, s.y * h, s.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        if (!meteor && tick >= nextMeteor) {
+          meteor = { x: w * (0.45 + Math.random() * 0.45), y: h * (0.05 + Math.random() * 0.25), vx: -6.2, vy: 2.8, life: 0, max: 28 };
+          nextMeteor = tick + 220 + Math.floor(Math.random() * 180);
+        }
+        if (meteor) {
+          meteor.x += meteor.vx; meteor.y += meteor.vy; meteor.life++;
+          const prog = meteor.life / meteor.max;
+          const ma = Math.sin(Math.PI * prog) * 0.85;
+          const grad = ctx.createLinearGradient(meteor.x, meteor.y, meteor.x - meteor.vx * 11, meteor.y - meteor.vy * 11);
+          grad.addColorStop(0, `rgba(224,242,254,${ma.toFixed(2)})`);
+          grad.addColorStop(1, "rgba(56,189,248,0)");
+          ctx.strokeStyle = grad; ctx.lineWidth = 1.8;
+          ctx.beginPath(); ctx.moveTo(meteor.x, meteor.y); ctx.lineTo(meteor.x - meteor.vx * 11, meteor.y - meteor.vy * 11); ctx.stroke();
+          if (meteor.life >= meteor.max) meteor = null;
+        }
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
     })();
   </script>
 </body>

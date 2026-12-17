@@ -41,12 +41,18 @@ def run_tests():
     app_main.intel_service.db = app_main.db
 
     with TestClient(app_main.app) as client:
-        # 1. Health & WebApp root
+        # 1. Health, Assets & WebApp root (both GET and HEAD)
         r_health = client.get("/health")
         assert r_health.status_code == 200 and r_health.json()["ok"] is True
+        assert client.head("/health").status_code == 200
 
         r_root = client.get("/")
         assert r_root.status_code == 200 and "Galactic Intel Studio" in r_root.text
+        assert client.head("/").status_code == 200
+
+        assert client.get("/assets/hero_banner.webp").status_code == 200
+        assert client.get("/assets/avatar.webp").status_code == 200
+        assert client.get("/assets/../main.py").status_code == 404
 
         # 2. Webhook secret guard
         assert client.post("/webhook", json={"update_id": 1}).status_code == 403

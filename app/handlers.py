@@ -1,4 +1,5 @@
 import time
+from pathlib import Path
 from typing import Any
 
 from app.bot_api import BotApiClient
@@ -38,6 +39,9 @@ class BotRouter:
         self.intel = intel
         self.db = db
         self.bot_username = bot_username
+        self._assets_dir = Path(__file__).resolve().parent.parent / "web" / "assets"
+        self._cached_hero_fid: str | None = None
+        self._cached_hero_tag: str = ""
 
     async def handle_update(self, upd: dict[str, Any]) -> None:
         if "message" in upd:
@@ -328,26 +332,94 @@ class BotRouter:
             )
             await self.bot_api.send_rich_message(chat_id, rich, f"🔒 <b>Hidden Forward:</b> {_esc(name)}", reply_to_message_id=msg_id)
 
+    async def _send_start_hero_animation(self, chat_id: int, sender: dict[str, Any], msg_id: int) -> None:
+        hero_path = self._assets_dir / "hero_welcome.mp4"
+        if not hero_path.is_file():
+            return
+        name = _esc(sender.get("first_name") or "Explorer")
+        tag = str(hero_path.stat().st_size)
+        caption = (
+            f"✦ <b>GALACTIC INTEL OBSERVATORY</b> ✦\n"
+            f"Welcome aboard, <b>{name}</b>!\n\n"
+            f"◈ <i>Anime-Powered OSINT · Bot API 10.5 · Hybrid MTProto</i>\n"
+            f"Send any <code>@username</code>, numeric ID, <code>-100chat</code>, "
+            f"<code>t.me/link</code>, forward, or <code>+phone</code>."
+        )
+        inline_rows: list[list[dict[str, Any]]] = []
+        row1: list[dict[str, Any]] = [
+            {"text": "🪪 Scan My Intel", "callback_data": "self_intel", "style": "primary"},
+            {"text": "🔎 Try Inline", "switch_inline_query_current_chat": "/info", "style": "success"},
+        ]
+        inline_rows.append(row1)
+        if self.settings.public_url:
+            inline_rows.append([
+                {"text": "🌌 Launch Anime Galactic Studio", "web_app": {"url": self.settings.public_url}, "style": "primary"}
+            ])
+        markup = {"inline_keyboard": inline_rows}
+
+        # Check memory or persisted DB cache for instant Telegram file_id delivery
+        cached_fid = self._cached_hero_fid if self._cached_hero_tag == tag else None
+        if not cached_fid:
+            saved = (await self.db.get_settings()).get("HERO_ANIM_FILE_ID", "")
+            if saved.startswith(f"{tag}:"):
+                cached_fid = saved.split(":", 1)[1]
+                self._cached_hero_fid = cached_fid
+                self._cached_hero_tag = tag
+
+        if cached_fid:
+            res = await self.bot_api.send_animation(
+                chat_id, cached_fid, caption=caption, reply_markup=markup, reply_to_message_id=msg_id
+            )
+            if res.get("ok"):
+                return
+
+        res = await self.bot_api.send_animation(
+            chat_id,
+            hero_path.read_bytes(),
+            caption=caption,
+            filename="galactic_observatory.mp4",
+            reply_markup=markup,
+            reply_to_message_id=msg_id,
+            width=960,
+            height=540,
+        )
+        if res.get("ok"):
+            anim_obj = (res.get("result") or {}).get("animation") or (res.get("result") or {}).get("video") or {}
+            fid = anim_obj.get("file_id")
+            if fid:
+                self._cached_hero_fid = fid
+                self._cached_hero_tag = tag
+                await self.db.set_setting("HERO_ANIM_FILE_ID", f"{tag}:{fid}")
+
     async def _handle_start(self, chat_id: int, msg_id: int, sender: dict[str, Any], is_private: bool) -> None:
         name = _esc(sender.get("first_name") or "Explorer")
+        if is_private:
+            await self._send_start_hero_animation(chat_id, sender, msg_id)
+
         rich = (
-            f"<h3>🌌 Galactic Intel Bot — Command Center</h3>"
-            f"<p>Welcome, <b>{name}</b>! Built on <b>Bot API 10.5 Rich HTML + Hybrid MTProto</b>.</p>"
+            f"<h3>🌌 Celestial Command Deck</h3>"
+            f"<p>Ready for <b>{name}</b> · Pick any target below or paste an identifier.</p>"
             f"<table bordered striped compact>"
-            f"<tr><th>Input Method</th><th>What You Can Inspect</th></tr>"
-            f"<tr><td>🎯 Colored Picker</td><td>Pick any User, Bot, Group, Channel, Contact or Location</td></tr>"
-            f"<tr><td>💬 Direct Input</td><td>Send <code>@username</code>, <code>user_id</code>, <code>-100chat</code>, <code>t.me/link</code>, or <code>+phone</code></td></tr>"
-            f"<tr><td>📨 Forward Message</td><td>Forward any message to expose original sender/channel intel</td></tr>"
-            f"<tr><td>⚖️ Advanced Tools</td><td><code>/compare</code> · <code>/history</code> · <code>/risk</code> · <code>/pfp</code></td></tr>"
+            f"<tr><th>✦ Module</th><th>◈ Intelligence Scope</th></tr>"
+            f"<tr><td>🎯 Colored Picker</td><td>User, Bot, Group, Forum, Channel, Contact or Location</td></tr>"
+            f"<tr><td>⚡ Live Dossier</td><td>Datacenter, Creation Age, Star Gifts, Common Chats, Bio</td></tr>"
+            f"<tr><td>🕰️ Change Radar</td><td><code>/history</code> tracks Name, @Username &amp; Bio edits</td></tr>"
+            f"<tr><td>⚖️ Compare &amp; Risk</td><td><code>/compare @a @b</code> · <code>/risk</code> · <code>/pfp</code></td></tr>"
             f"</table>"
             f"<footer>🌌 @{_esc(self.bot_username)} · Hybrid Intelligence Engine</footer>"
         )
         fb = (
-            f"🌌 <b>Galactic Intel Bot</b>\n"
-            f"Welcome, <b>{name}</b>! Use the colored buttons below or send any <code>@username</code>, ID, link, forward, or <code>+phone</code>."
+            f"🌌 <b>Galactic Intel Command Deck</b>\n"
+            f"Use the colored buttons below or send any <code>@username</code>, ID, link, forward, or <code>+phone</code>."
         )
         kb = build_peer_picker_keyboard(self.settings.public_url) if is_private else None
-        await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=kb, reply_to_message_id=msg_id)
+        await self.bot_api.send_rich_message(
+            chat_id,
+            rich,
+            fb,
+            reply_markup=kb,
+            reply_to_message_id=None if is_private else msg_id,
+        )
 
     async def _handle_help(self, chat_id: int, msg_id: int, thread_id: int | None, ephem: dict[str, Any] | None) -> None:
         rich = (
@@ -373,7 +445,20 @@ class BotRouter:
             f"• <code>/risk [target]</code> — Trust Score 0-100\n"
             f"• <code>/pfp [target]</code> — Download HD PFPs"
         )
-        await self.bot_api.send_rich_message(chat_id, rich, fb, reply_to_message_id=msg_id, message_thread_id=thread_id, ephemeral_params=ephem)
+        rows = [
+            [{"text": "🔎 Try Inline Search", "switch_inline_query_current_chat": "/info", "style": "success"}]
+        ]
+        if self.settings.public_url:
+            rows[0].insert(0, {"text": "🌌 Open Galactic Studio", "web_app": {"url": self.settings.public_url}, "style": "primary"})
+        await self.bot_api.send_rich_message(
+            chat_id,
+            rich,
+            fb,
+            reply_markup={"inline_keyboard": rows},
+            reply_to_message_id=msg_id,
+            message_thread_id=thread_id,
+            ephemeral_params=ephem,
+        )
 
     async def _handle_id(self, chat_id: int, msg: dict[str, Any], uid: int, thread_id: int | None, ephem: dict[str, Any] | None) -> None:
         rows = [
@@ -452,7 +537,11 @@ class BotRouter:
 
         parts = data.split(":", 2)
         action = parts[0]
-        if action == "pfp" and len(parts) == 3:
+        if action == "self_intel" and uid:
+            await self.db.touch_user(uid, inc_lookup=True)
+            res = await self.intel.lookup(uid, actor_id=uid)
+            await self._send_intel_card(chat_id, res, reply_to_id=msg.get("message_id"), is_group=is_group)
+        elif action == "pfp" and len(parts) == 3:
             await self._deliver_pfps(chat_id, parts[2], msg.get("message_id"))
         elif action == "hist" and len(parts) == 3:
             eid = int(parts[2]) if parts[2].lstrip("-").isdigit() else None

@@ -19,6 +19,7 @@ from app.intel import IntelligenceService
 from app.mtproto import MtprotoBridge
 
 WEB_DIR = Path(__file__).parent / "web"
+ASSETS_DIR = (WEB_DIR / "assets").resolve()
 
 settings: Settings = load_settings()
 db = Database(database_url=settings.database_url)
@@ -120,12 +121,20 @@ class BanReq(BaseModel):
     reason: str = Field(default="", max_length=200)
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def serve_webapp():
     return FileResponse(WEB_DIR / "index.html")
 
 
-@app.get("/health")
+@app.get("/assets/{filename}")
+async def serve_asset(filename: str):
+    target = (ASSETS_DIR / filename).resolve()
+    if target.parent != ASSETS_DIR or not target.is_file():
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return FileResponse(target, headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     return {
         "ok": True,
