@@ -751,15 +751,15 @@ class MtprotoBridge:
             if len(row) >= 4 and row[3]
         ]
 
-    async def search_archive_mentions(self, entity_id: int | str, known_usernames: list[str] | None = None) -> list[dict[str, Any]]:
-        """Zero-quota scan of Userbot's own Telegram dialogs & bot archives for frozen mentions of entity_id."""
+    async def search_archive_mentions(self, entity_id: int | str, known_usernames: list[str] | None = None, deep: bool = False) -> list[dict[str, Any]]:
+        """Zero-quota paginated scan of Userbot's own Telegram dialogs & bot archives for frozen past records."""
         import re
         try:
             eid_int = int(str(entity_id).replace("-100", ""))
         except Exception:
             return []
         hit = self._archive_cache.get(eid_int)
-        if hit and (time.time() - hit[0]) < 180.0:
+        if not deep and hit and (time.time() - hit[0]) < 180.0:
             return hit[1]
         client = await self._ensure_client()
         if not client:
@@ -767,67 +767,118 @@ class MtprotoBridge:
 
         results: list[dict[str, Any]] = []
         seen_sigs: set[tuple[str, str]] = set()
-        bot_handles = {"galacticintel_bot", "teleinfoappbot", "sangmata_beta_bot", "sangmata_bot", "missrose_bot"}
+        bot_handles = {"galacticintel_bot", "teleinfoappbot", "sangmata_beta_bot", "sangmata_bot", "missrose_bot", "creationdatebot", "username_to_id_bot"}
+        self_chat_names = {"@galacticintel_bot", "galactic intel bot"}
+        cur_uns = {u.lstrip("@").lower() for u in (known_usernames or []) if u}
 
-        async def _run_q(q_str: str):
+        def _parse_msg_text(txt: str, mdate: int, src_name: str, require_structured: bool = True) -> None:
+            if not txt:
+                return
+            for pat, ftype in [
+                (r"(?:Name|Title|First Name|Full Name|Names?)\s*[:\-]\s*([^\n|]{2,64})", "Archive Name"),
+                (r"(?:Username|Handle|User)\s*[:\-]\s*@([A-Za-z0-9_]{3,32})", "Archive @Handle"),
+                (r"(?:\[\d{2}[/\-]\d{2}[/\-]\d{2,4}[^\]]*\])\s*([^\n]{2,54})", "Archive Record"),
+                (r"^(?:\d{1,2}\.|[•\-])\s*(?:[0-9/\-:]+\s+)?(@[A-Za-z0-9_]{4,32}|[A-Za-z0-9_\u0080-\uffff ]{2,42})(?:\s*\(|$)", "Archive Record"),
+            ]:
+                for match in re.findall(pat, txt, flags=re.IGNORECASE | re.MULTILINE):
+                    val = match.strip(" •|:-")
+                    vl = val.lstrip("@").lower()
+                    if not val or vl in bot_handles or vl in ("none", "empty", "unknown"):
+                        continue
+                    # Skip repeating the exact already-known current username as an archive record
+                    if ftype == "Archive @Handle" and vl in cur_uns:
+                        continue
+                    sig = (ftype, vl)
+                    if sig not in seen_sigs:
+                        seen_sigs.add(sig)
+                        results.append({"field": ftype, "value": val, "date": mdate, "chat": src_name})
+
+            if not require_structured or any(k in txt.lower() for k in ("username", "history", "names", "id:", "first name", "sangmata", "teleinfo", "creation")):
+                for uh in re.findall(r"@([A-Za-z0-9_]{4,32})", txt):
+                    ul = uh.lower()
+                    if ul in bot_handles or ul in cur_uns:
+                        continue
+                    sig = ("Archive @Handle", ul)
+                    if sig not in seen_sigs:
+                        seen_sigs.add(sig)
+                        results.append({"field": "Archive @Handle", "value": f"@{uh}", "date": mdate, "chat": src_name})
+
+        # 1. Paginated global search for numeric entity ID (skips @GalacticIntel_bot self-messages!)
+        off_rate = 0
+        off_id = 0
+        off_peer: Any = raw.types.InputPeerEmpty()
+        pages = 3 if deep else 2
+        for _ in range(pages):
             try:
-                return await client.invoke(
+                res = await client.invoke(
                     raw.functions.messages.SearchGlobal(
-                        q=q_str,
+                        q=str(eid_int),
                         filter=raw.types.InputMessagesFilterEmpty(),
                         min_date=0,
                         max_date=0,
-                        offset_rate=0,
-                        offset_peer=raw.types.InputPeerEmpty(),
-                        offset_id=0,
-                        limit=20,
+                        offset_rate=off_rate,
+                        offset_peer=off_peer,
+                        offset_id=off_id,
+                        limit=30,
                     )
                 )
             except Exception:
-                return None
+                break
+            msgs = getattr(res, "messages", []) or []
+            if not msgs:
+                break
 
-        res = await _run_q(str(eid_int))
-        if res:
             chat_titles: dict[int, str] = {}
+            peers_by_id: dict[int, Any] = {}
             for ch in getattr(res, "chats", []) or []:
                 chat_titles[int(ch.id)] = getattr(ch, "title", "") or f"Chat {ch.id}"
+                if getattr(ch, "access_hash", None):
+                    peers_by_id[int(ch.id)] = raw.types.InputPeerChannel(channel_id=ch.id, access_hash=ch.access_hash)
             for u in getattr(res, "users", []) or []:
                 un_u = getattr(u, "username", None)
                 chat_titles[int(u.id)] = f"@{un_u}" if un_u else (getattr(u, "first_name", "") or f"User {u.id}")
+                if getattr(u, "access_hash", None):
+                    peers_by_id[int(u.id)] = raw.types.InputPeerUser(user_id=u.id, access_hash=u.access_hash)
 
-            for m in getattr(res, "messages", []) or []:
+            for m in msgs:
                 txt = getattr(m, "message", "") or ""
-                if str(eid_int) not in txt:
-                    continue
-                mdate = int(getattr(m, "date", 0) or 0)
                 peer = getattr(m, "peer_id", None)
                 pid = getattr(peer, "channel_id", None) or getattr(peer, "chat_id", None) or getattr(peer, "user_id", None) or 0
                 src_name = chat_titles.get(int(pid), "Archive Chat")
+                if src_name.lower() in self_chat_names:
+                    continue
+                if str(eid_int) not in txt:
+                    continue
+                _parse_msg_text(txt, int(getattr(m, "date", 0) or 0), src_name)
 
-                # Extract structured Name / Username patterns (from bot cards, welcome logs, or history logs)
-                for pat, ftype in [
-                    (r"(?:Name|Title|First Name|Full Name)\s*[:\-]\s*([^\n|]{2,64})", "Archive Name"),
-                    (r"(?:Username|Handle|User)\s*[:\-]\s*@([A-Za-z0-9_]{3,32})", "Archive @Handle"),
-                    (r"(?:\[\d{2}[/\-]\d{2}[/\-]\d{2,4}[^\]]*\])\s*([^@\n(]{2,48})", "Archive Record"),
-                ]:
-                    for match in re.findall(pat, txt, flags=re.IGNORECASE):
-                        val = match.strip(" •|:-")
-                        if not val or val.lower() in bot_handles:
-                            continue
-                        sig = (ftype, val.lower())
-                        if sig not in seen_sigs:
-                            seen_sigs.add(sig)
-                            results.append({"field": ftype, "value": val, "date": mdate, "chat": src_name})
+            last_m = msgs[-1]
+            off_id = int(getattr(last_m, "id", 0) or 0)
+            off_rate = int(getattr(last_m, "date", 0) or 0)
+            lpeer = getattr(last_m, "peer_id", None)
+            lpid = getattr(lpeer, "channel_id", None) or getattr(lpeer, "chat_id", None) or getattr(lpeer, "user_id", None) or 0
+            off_peer = peers_by_id.get(int(lpid), raw.types.InputPeerEmpty())
+            if len(results) >= 12 or len(msgs) < 30:
+                break
 
-                # Also extract plain @mentions only when message looks like a structured info/history log
-                if any(k in txt.lower() for k in ("username", "history", "names", "id:", "first name", "sangmata", "teleinfo")):
-                    for uh in re.findall(r"@([A-Za-z0-9_]{4,32})", txt):
-                        if uh.lower() in bot_handles:
-                            continue
-                        sig = ("Archive @Handle", uh.lower())
-                        if sig not in seen_sigs:
-                            seen_sigs.add(sig)
-                            results.append({"field": "Archive @Handle", "value": f"@{uh}", "date": mdate, "chat": src_name})
+        # 2. On Deep Scan, also check existing Info/SangMata bot DMs for inline tg://user?id= links (zero bot quota!)
+        if deep and len(results) < 8:
+            try:
+                async for d in client.get_dialogs(limit=80):
+                    c = getattr(d, "chat", None)
+                    un_d = (getattr(c, "username", "") or "").lower()
+                    if not un_d or un_d == "galacticintel_bot":
+                        continue
+                    if not any(k in un_d for k in ("sangmata", "teleinfo", "usinfo", "creation", "funstat", "username_to_id")):
+                        continue
+                    async for msg_h in client.get_chat_history(c.id, limit=30):
+                        mtxt = getattr(msg_h, "text", None) or getattr(msg_h, "caption", None) or ""
+                        ents = getattr(msg_h, "entities", None) or getattr(msg_h, "caption_entities", None) or []
+                        has_mention_id = any(getattr(getattr(e, "user", None), "id", None) == eid_int for e in ents)
+                        if str(eid_int) in mtxt or has_mention_id:
+                            dts = int(msg_h.date.timestamp()) if getattr(msg_h, "date", None) else 0
+                            _parse_msg_text(mtxt, dts, f"@{un_d}")
+            except Exception:
+                pass
 
         self._archive_cache[eid_int] = (time.time(), results[:15])
         return results[:15]

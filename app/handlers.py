@@ -559,9 +559,11 @@ class BotRouter:
             eid = data.get("entity_id") or target
             etype = data.get("entity_type") or "user"
             t_arg = (data.get("username") or "").lstrip("@") or eid
-            pfp_tl, is_w = await asyncio.gather(
+            pfp_tl, is_w, arch_hits = await asyncio.gather(
                 self.mtproto.get_pfp_timeline(t_arg) if (self.mtproto.enabled and int(data.get("pfp_count") or 0) > 0) else asyncio.sleep(0, result=[]),
                 self.db.is_watched(entity_id=data.get("entity_id")),
+                asyncio.wait_for(self.mtproto.search_archive_mentions(eid, data.get("all_usernames"), deep=False), timeout=1.5) if (self.mtproto.enabled and isinstance(eid, int) and not (res.get("history") or [])) else asyncio.sleep(0, result=[]),
+                return_exceptions=True,
             )
             rich, fb = render_history_rich_html(
                 data.get("full_name", target),
@@ -571,8 +573,9 @@ class BotRouter:
                 first_seen_ts=data.get("first_seen_ts"),
                 lookup_count=int(data.get("lookup_count") or 1),
                 current_username=data.get("username"),
-                is_watched=bool(is_w),
-                pfp_timeline=pfp_tl,
+                is_watched=bool(is_w) if not isinstance(is_w, Exception) else False,
+                pfp_timeline=[] if isinstance(pfp_tl, Exception) else pfp_tl,
+                archive_mentions=[] if isinstance(arch_hits, Exception) else arch_hits,
             )
             mk = build_history_inline_markup(
                 eid,
@@ -1173,22 +1176,27 @@ class BotRouter:
                 self.mtproto.get_pfp_timeline(t_arg) if (self.mtproto.enabled and int(data.get("pfp_count") or 0) > 0) else asyncio.sleep(0, result=[]),
             ]
             if action == "histdeep" and self.mtproto.enabled and eid:
-                coros.append(self.mtproto.search_archive_mentions(eid, data.get("all_usernames")))
+                coros.append(self.mtproto.search_archive_mentions(eid, data.get("all_usernames"), deep=True))
+            elif self.mtproto.enabled and eid and not (hist or []):
+                coros.append(asyncio.wait_for(self.mtproto.search_archive_mentions(eid, data.get("all_usernames"), deep=False), timeout=1.5))
             else:
                 coros.append(asyncio.sleep(0, result=[]))
-            is_w, pfp_tl, arch_hits = await asyncio.gather(*coros)
+            is_w, pfp_tl, arch_hits = await asyncio.gather(*coros, return_exceptions=True)
+            is_w_b = bool(is_w) if not isinstance(is_w, Exception) else False
+            pfp_l = [] if isinstance(pfp_tl, Exception) else pfp_tl
+            arch_l = [] if isinstance(arch_hits, Exception) else arch_hits
             title = data.get("full_name") or eid_str
             rich, fb = render_history_rich_html(
                 title, eid_str, hist or [], self.bot_username,
                 first_seen_ts=data.get("first_seen_ts"),
                 lookup_count=int(data.get("lookup_count") or 1),
                 current_username=data.get("username"),
-                is_watched=bool(is_w),
-                pfp_timeline=pfp_tl,
-                archive_mentions=arch_hits,
+                is_watched=is_w_b,
+                pfp_timeline=pfp_l,
+                archive_mentions=arch_l,
             )
             mk = build_history_inline_markup(
-                eid_str, etype=parts[1], is_watched=bool(is_w),
+                eid_str, etype=parts[1], is_watched=is_w_b,
                 public_url="" if is_group else self.settings.public_url,
                 username=(data.get("username") or ""),
             )

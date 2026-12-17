@@ -329,7 +329,7 @@ async def intel_history_deep(target: str, user: dict[str, Any] = Depends(require
     t_arg = (d.get("username") or "").lstrip("@") or eid
     pfp_tl, arch_hits = await asyncio.gather(
         mtproto.get_pfp_timeline(t_arg) if (mtproto.enabled and int(d.get("pfp_count") or 0) > 0) else asyncio.sleep(0, result=[]),
-        mtproto.search_archive_mentions(eid, d.get("all_usernames")) if (mtproto.enabled and eid) else asyncio.sleep(0, result=[]),
+        mtproto.search_archive_mentions(eid, d.get("all_usernames"), deep=True) if (mtproto.enabled and eid) else asyncio.sleep(0, result=[]),
     )
     res["pfp_timeline"] = pfp_tl
     res["archive_mentions"] = arch_hits

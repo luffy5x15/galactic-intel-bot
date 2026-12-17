@@ -559,26 +559,26 @@ def render_history_rich_html(
     other_events = [h for h in history if h not in name_events and h not in user_events]
 
     fs_unix = int(first_seen_ts) if first_seen_ts else int(datetime.now(timezone.utc).timestamp())
-    watch_badge = "📡 <b>Live Watch:</b> 🟢 Active" if is_watched else "📡 <b>Live Watch:</b> ⚪ Off"
+    watch_badge = "🟢 Active" if is_watched else "⚪ Off"
     summary_line = (
-        f'<p>🆔 <code>{_esc(eid)}</code> · 👁️ First Seen: <tg-time unix="{fs_unix}" format="rDT">{_short_ts(fs_unix)}</tg-time>'
-        f" · 🔎 Checks: <code>{lookup_count}</code> · {watch_badge}</p>"
+        f"<p>🆔 <code>{_esc(eid)}</code> · 👁️ Tracked Since: <code>{_short_ts(fs_unix)}</code>"
+        f" · 🔎 Checks: <code>{lookup_count}</code> · 📡 <b>Watch:</b> {watch_badge}</p>"
     )
 
-    # 1. Name History Table (SangMata style + earliest baseline!)
+    # 1. Name History Table (Rich HTML — no <tg-time> since Bot API sendRichMessage rejects custom date tags!)
     name_rows = []
     for idx, h in enumerate(name_events[:12], 1):
         ts = int(h.get("detected_at") or fs_unix)
         name_rows.append(
-            f'<tr><td><code>#{idx}</code></td><td><tg-time unix="{ts}" format="wDT">{_short_ts(ts)}</tg-time></td>'
+            f'<tr><td><code>#{idx}</code></td><td><code>{_short_ts(ts)}</code></td>'
             f'<td>{_esc(h.get("old_value") or "∅")} ➔ <b>{_esc(h.get("new_value") or "∅")}</b></td></tr>'
         )
     earliest_name = name_events[-1].get("old_value") if name_events and name_events[-1].get("old_value") else title
     name_rows.append(
-        f'<tr><td><code>Base</code></td><td><tg-time unix="{fs_unix}" format="rD">{_short_ts(fs_unix)}</tg-time></td>'
+        f'<tr><td><code>Base</code></td><td><code>{_short_ts(fs_unix)}</code></td>'
         f'<td><b>{_esc(earliest_name)}</b> <i>(Initial Baseline)</i></td></tr>'
     )
-    tbl_names = f"<table bordered striped compact><caption>🪪 Name History ({len(name_events)} changes)</caption><tr><th>#</th><th>Date</th><th>Record / Transition</th></tr>{''.join(name_rows)}</table>"
+    tbl_names = f"<table bordered striped compact><caption>🪪 Name History ({len(name_events)} changes)</caption><tr><th>#</th><th>Date (UTC)</th><th>Record / Transition</th></tr>{''.join(name_rows)}</table>"
 
     # 2. Username History Table
     un_rows = []
@@ -589,39 +589,39 @@ def render_history_rich_html(
         ov_d = f"@{_esc(ov)}" if ov and ov != "none" and not ov.startswith("@") else _esc(ov)
         nv_d = f"@{_esc(nv)}" if nv and nv != "none" and not nv.startswith("@") else _esc(nv)
         un_rows.append(
-            f'<tr><td><code>#{idx}</code></td><td><tg-time unix="{ts}" format="wDT">{_short_ts(ts)}</tg-time></td>'
+            f'<tr><td><code>#{idx}</code></td><td><code>{_short_ts(ts)}</code></td>'
             f"<td>{ov_d} ➔ <b>{nv_d}</b></td></tr>"
         )
     earliest_un = user_events[-1].get("old_value") if user_events else (current_username or "None")
-    un_base = f"@{_esc(str(earliest_un).lstrip('@'))}" if earliest_un and earliest_un != "None" else "<i>No @Username</i>"
+    un_base = f"@{_esc(str(earliest_un).lstrip('@'))}" if earliest_un and earliest_un != "None" else "<i>No Username</i>"
     un_rows.append(
-        f'<tr><td><code>Base</code></td><td><tg-time unix="{fs_unix}" format="rD">{_short_ts(fs_unix)}</tg-time></td>'
+        f'<tr><td><code>Base</code></td><td><code>{_short_ts(fs_unix)}</code></td>'
         f"<td>{un_base} <i>(Initial Baseline)</i></td></tr>"
     )
-    tbl_un = f"<table bordered striped compact><caption>🔗 @Username History ({len(user_events)} changes)</caption><tr><th>#</th><th>Date</th><th>Handle / Transition</th></tr>{''.join(un_rows)}</table>"
+    tbl_un = f"<table bordered striped compact><caption>🔗 Username History ({len(user_events)} changes)</caption><tr><th>#</th><th>Date (UTC)</th><th>Handle / Transition</th></tr>{''.join(un_rows)}</table>"
 
     # 3. Bio, PFP & Status Telemetry Table
     extra_block = ""
     if other_events:
         ex_rows = "".join(
-            f'<tr><td><tg-time unix="{int(h.get("detected_at") or fs_unix)}" format="wDT">{_short_ts(h.get("detected_at"))}</tg-time></td>'
+            f'<tr><td><code>{_short_ts(h.get("detected_at"))}</code></td>'
             f'<td><b>{_esc(h["field_name"])}</b></td>'
             f'<td>{_esc(h.get("old_value") or "∅")} ➔ <b>{_esc(h.get("new_value") or "∅")}</b></td></tr>'
             for h in other_events[:10]
         )
-        extra_block = f"<table bordered striped compact><caption>📝 Bio, PFP &amp; Status Changes ({len(other_events)})</caption><tr><th>Date</th><th>Field</th><th>Transition</th></tr>{ex_rows}</table>"
+        extra_block = f"<table bordered striped compact><caption>📝 Bio, PFP &amp; Status Changes ({len(other_events)})</caption><tr><th>Date (UTC)</th><th>Field</th><th>Transition</th></tr>{ex_rows}</table>"
 
     # 4. Historical Profile Photo Upload Dates (Direct Telegram metadata, zero quota!)
     pfp_block = ""
     if pfp_timeline:
         p_rows = "".join(
-            f'<tr><td><code>#{p["index"]}</code></td><td><tg-time unix="{int(p["date"])}" format="rD">{_short_ts(p["date"])}</tg-time></td>'
+            f'<tr><td><code>#{p["index"]}</code></td><td><code>{_short_ts(p["date"])}</code></td>'
             f'<td>{"🎬 Video PFP" if p.get("is_video") else "🖼️ Profile Photo"} uploaded</td></tr>'
             for p in pfp_timeline[:8]
         )
-        pfp_block = f"<table bordered striped compact><caption>🖼️ Telegram PFP Upload Timeline ({len(pfp_timeline)} media)</caption><tr><th>#</th><th>Uploaded</th><th>Type</th></tr>{p_rows}</table>"
+        pfp_block = f"<table bordered striped compact><caption>🖼️ Telegram PFP Upload Timeline ({len(pfp_timeline)} media)</caption><tr><th>#</th><th>Uploaded (UTC)</th><th>Type</th></tr>{p_rows}</table>"
 
-    # 5. Archive Mention Hits (if user tapped Deep Archive Scan — quota-free userbot search)
+    # 5. Archive Mention Hits (Recovered past names/usernames from external chats & bot archives)
     arch_block = ""
     if archive_mentions:
         a_rows = "".join(
@@ -634,7 +634,7 @@ def render_history_rich_html(
     tip = (
         ""
         if (history or archive_mentions)
-        else "<p><i>⚡ Real-time MTProto Push Listener + Watch Live Changes capture future Name/@Username/PFP edits automatically in &lt;1s (zero quota!). Tap <b>🔍 Archive Scan</b> for past group mentions.</i></p>"
+        else "<p><i>⚡ Zero changes recorded since tracking began. Real-time MTProto stream now auto-captures every future Name, Username, Bio &amp; PFP edit in &lt;1s (0 quota).</i></p>"
     )
     rich = (
         f"<h3>🕰️ Galactic SangMata+ History · {_esc(title)}</h3>"
@@ -643,25 +643,29 @@ def render_history_rich_html(
     )
 
     fb_lines = [
-        f"🕰️ <b>SangMata+ History: {_esc(title)}</b> (<code>{_esc(eid)}</code>)",
-        f"👁️ First Seen: {_short_ts(fs_unix)} · Checks: {lookup_count}\n",
-        "<b>🪪 Name History:</b>",
+        f"🕰️ <b>Galactic SangMata+ History</b>",
+        f"┌ 👤 <b>{_esc(title)}</b> (<code>{_esc(eid)}</code>)",
+        f"├ 👁️ First Seen: <code>{_short_ts(fs_unix)}</code> · Checks: <code>{lookup_count}</code>",
+        f"└ 📡 Live Watch: {watch_badge}\n",
+        f"<b>🪪 Name History ({len(name_events)})</b>",
     ]
     for idx, h in enumerate(name_events[:6], 1):
-        fb_lines.append(f"{idx}. [{_short_ts(h.get('detected_at'))}] {_esc(h.get('old_value') or '∅')} ➔ <b>{_esc(h.get('new_value') or '∅')}</b>")
-    fb_lines.append(f"• Base: <b>{_esc(earliest_name)}</b>")
-    fb_lines.append("\n<b>🔗 Username History:</b>")
+        fb_lines.append(f"├ #{idx} [<code>{_short_ts(h.get('detected_at'))}</code>] {_esc(h.get('old_value') or '∅')} ➔ <b>{_esc(h.get('new_value') or '∅')}</b>")
+    fb_lines.append(f"└ Base [<code>{_short_ts(fs_unix)}</code>]: <b>{_esc(earliest_name)}</b>")
+    fb_lines.append(f"\n<b>🔗 Username History ({len(user_events)})</b>")
     for idx, h in enumerate(user_events[:6], 1):
-        fb_lines.append(f"{idx}. [{_short_ts(h.get('detected_at'))}] @{_esc(h.get('old_value') or 'none')} ➔ <b>@{_esc(h.get('new_value') or 'none')}</b>")
-    fb_lines.append(f"• Base: {un_base}")
+        fb_lines.append(f"├ #{idx} [<code>{_short_ts(h.get('detected_at'))}</code>] @{_esc(h.get('old_value') or 'none')} ➔ <b>@{_esc(h.get('new_value') or 'none')}</b>")
+    fb_lines.append(f"└ Base [<code>{_short_ts(fs_unix)}</code>]: {un_base}")
     if other_events:
-        fb_lines.append("\n<b>📝 Other Changes:</b>")
+        fb_lines.append(f"\n<b>📝 Other Changes ({len(other_events)})</b>")
         for h in other_events[:5]:
             fb_lines.append(f"• {_esc(h['field_name'])}: {_esc(h.get('old_value') or '∅')} ➔ <b>{_esc(h.get('new_value') or '∅')}</b>")
     if pfp_timeline:
-        fb_lines.append(f"\n<b>🖼️ PFP Upload Timeline ({len(pfp_timeline)}):</b> " + ", ".join(f"#{p['index']} [{_short_ts(p['date'])}]" for p in pfp_timeline[:5]))
+        fb_lines.append(f"\n<b>🖼️ PFP Upload Timeline ({len(pfp_timeline)})</b>")
+        for p in pfp_timeline[:5]:
+            fb_lines.append(f"• #{p['index']} — <code>{_short_ts(p['date'])}</code> ({'🎬 Video' if p.get('is_video') else '🖼️ Photo'})")
     if archive_mentions:
-        fb_lines.append("\n<b>📜 Archive Mentions:</b>")
+        fb_lines.append(f"\n<b>📜 Archive Mentions ({len(archive_mentions)})</b>")
         for a in archive_mentions[:5]:
             fb_lines.append(f"• {_esc(a.get('field'))}: <b>{_esc(a.get('value'))}</b> ({_esc(a.get('chat'))})")
     return rich, "\n".join(fb_lines)
