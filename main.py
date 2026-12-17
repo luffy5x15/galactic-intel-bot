@@ -147,6 +147,16 @@ def require_admin(user: dict[str, Any] = Depends(require_tg_user)) -> dict[str, 
     return user
 
 
+def require_owner(user: dict[str, Any] = Depends(require_tg_user)) -> dict[str, Any]:
+    if int(user["id"]) != settings.owner_id:
+        raise HTTPException(status_code=403, detail="Owner access only.")
+    return user
+
+
+class RejoinReq(BaseModel):
+    chat_id: int
+
+
 class LookupReq(BaseModel):
     target: str = Field(..., min_length=1, max_length=128)
     force_refresh: bool = False
@@ -371,3 +381,20 @@ async def admin_test_mtproto(_: dict[str, Any] = Depends(require_admin)):
     if res:
         return {"ok": True, "message": f"Connected as bridge · Inspected {res.get('full_name')} (DC {res.get('dc_id')})"}
     return {"ok": False, "message": "MTProto client failed to connect"}
+
+
+# ---------------- OWNER WHAT-I-OWN & LEFT CHANNELS VAULT ----------------
+
+@app.get("/api/owner/whatiown")
+async def owner_whatiown(refresh: bool = Query(False), _: dict[str, Any] = Depends(require_owner)):
+    return await mtproto.scan_ownership(force=refresh)
+
+
+@app.post("/api/owner/whatiown/takeout")
+async def owner_whatiown_takeout(_: dict[str, Any] = Depends(require_owner)):
+    return await mtproto.scan_left_channels_takeout()
+
+
+@app.post("/api/owner/whatiown/rejoin")
+async def owner_whatiown_rejoin(req: RejoinReq, _: dict[str, Any] = Depends(require_owner)):
+    return await mtproto.rejoin_channel(req.chat_id)

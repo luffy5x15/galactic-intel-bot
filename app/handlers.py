@@ -12,6 +12,7 @@ from app.renderers import (
     _esc,
     build_history_inline_markup,
     build_intel_inline_markup,
+    build_ownership_picker_keyboard,
     build_peer_picker_keyboard,
     render_compare_rich_html,
     render_geo_rich_html,
@@ -19,6 +20,7 @@ from app.renderers import (
     render_intel_compact_html,
     render_intel_fallback_html,
     render_intel_rich_html,
+    render_ownership_rich_html,
     render_risk_rich_html,
 )
 
@@ -270,7 +272,16 @@ class BotRouter:
             cid = cs.get("chat_id")
             if cid:
                 req_id = cs.get("request_id")
-                etype = "channel" if req_id == 4 else "group"
+                etype = "channel" if req_id in (4, 11, 12, 16) else ("forum" if req_id == 15 else "group")
+                extra_badges = []
+                if req_id in (11, 13):
+                    extra_badges = ["👑 Owned", "🌐 Public"]
+                elif req_id in (12, 14):
+                    extra_badges = ["👑 Owned", "🔒 Private"]
+                elif req_id == 15:
+                    extra_badges = ["👑 Owned", "📬 Forum"]
+                elif req_id in (16, 17):
+                    extra_badges = ["🛡️ Admin"]
                 un = (cs.get("username") or "").lstrip("@")
                 title = cs.get("title") or (f"@{un}" if un else f"Chat {cid}")
                 photos = cs.get("photo") or []
@@ -290,7 +301,7 @@ class BotRouter:
                     "region": DC_REGION_SHORT.get(dc_dec, "Telegram CDN" if dc_dec else "Private"),
                     "pfp_count": 1 if best_fid else 0,
                     "shared_photo_file_id": best_fid,
-                    "badges": ["Channel" if etype == "channel" else "Group"] + (["Public"] if un else ["Private Chat"]),
+                    "badges": extra_badges or (["Channel" if etype == "channel" else "Group"] + (["Public"] if un else ["Private Chat"])),
                 }
                 lookup_q = un if un else cid
                 res = await self.intel.lookup(lookup_q, actor_id=uid, fallback_hint=hint)
@@ -383,6 +394,14 @@ class BotRouter:
 
         if cmd_lower == "/settings":
             await self._handle_settings_cmd(chat_id, uid, msg_id)
+            return
+
+        if cmd_lower in ("/whatiown", "/owned", "/leftowned", "/ownpicker"):
+            if not is_private:
+                await self.bot_api.send_message(chat_id, "🔒 Please use <code>/whatiown</code> inside DM with the bot for privacy!", reply_to_message_id=msg_id)
+                return
+            fk = "left" if cmd_lower == "/leftowned" else "all"
+            await self._handle_whatiown(chat_id, msg_id, uid, filter_key=fk, picker_only=(cmd_lower == "/ownpicker"))
             return
 
         if cmd_lower in ("/ping", "/speed"):
@@ -538,7 +557,20 @@ class BotRouter:
 
         # Plain DM lookups (no /command needed)
         if is_private:
-            if "my intel" in text.lower():
+            t_low = text.lower()
+            if "what i own" in t_low:
+                await self._handle_whatiown(chat_id, msg_id, uid, filter_key="all")
+                return
+            if "main peer picker" in t_low:
+                await self.bot_api.send_message(
+                    chat_id,
+                    "🎯 Switched back to **Main Peer Picker**.",
+                    parse_mode="Markdown",
+                    reply_markup=build_peer_picker_keyboard(self.settings.public_url),
+                    reply_to_message_id=msg_id,
+                )
+                return
+            if "my intel" in t_low:
                 await self.db.touch_user(uid, inc_lookup=True)
                 res = await self.intel.lookup(uid, actor_id=uid, fallback_hint=self._hint_from_tg_user(sender))
                 await self._send_intel_card(chat_id, res, reply_to_id=msg_id, is_group=False)
@@ -546,6 +578,49 @@ class BotRouter:
             await self.db.touch_user(uid, inc_lookup=True)
             res = await self.intel.lookup(text, actor_id=uid)
             await self._send_intel_card(chat_id, res, reply_to_id=msg_id, is_group=False)
+
+    async def _handle_whatiown(
+        self,
+        chat_id: int,
+        msg_id: int,
+        uid: int,
+        filter_key: str = "all",
+        picker_only: bool = False,
+    ) -> None:
+        is_owner = uid == self.settings.owner_id
+        # Switch keyboard to 7-category Public/Private/Forum/Admin Ownership Picker for ALL users
+        kb = build_ownership_picker_keyboard(self.settings.public_url)
+        if not is_owner or picker_only:
+            rich = (
+                f"<h3>👑 What Do I Own &amp; Admin Picker</h3>"
+                f"<p>Select any category from the colored keyboard below to inspect your owned or admined chats separated cleanly into <b>Public</b>, <b>Private</b>, and <b>Forums</b>.</p>"
+                f"<table bordered striped compact>"
+                f"<tr><th>Button</th><th>Filter Scope</th></tr>"
+                f"<tr><td>🌐 Public Owned</td><td>Channels &amp; Groups you founded with an @username</td></tr>"
+                f"<tr><td>🔒 Private Owned</td><td>Private Channels &amp; Groups you founded without @username</td></tr>"
+                f"<tr><td>📬 Owned Forums</td><td>Topic Forums owned by you</td></tr>"
+                f"<tr><td>🛡️ Admined Chats</td><td>Channels &amp; Groups where you hold Admin rights</td></tr>"
+                f"</table>"
+                f"<p><i>💡 Picking any chat returns its full DC, Creation Date, Member Count, Trust Score &amp; Copy ID card.</i></p>"
+                f"<footer>🌌 @{_esc(self.bot_username)} · Ownership Picker</footer>"
+            )
+            fb = "👑 <b>What Do I Own & Admin Picker</b>\nUse the colored keyboard below to pick your Public Owned, Private Owned, Forum, or Admined chats!"
+            await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=kb, reply_to_message_id=msg_id)
+            return
+
+        own = await self.mtproto.scan_ownership()
+        if not own.get("ok"):
+            await self.bot_api.send_message(chat_id, f"⚠️ {_esc(own.get('error'))}", reply_markup=kb, reply_to_message_id=msg_id)
+            return
+        rich, fb, inline_mk = render_ownership_rich_html(
+            own, filter_key=filter_key, page=0, bot_username=self.bot_username, public_url=self.settings.public_url
+        )
+        await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=inline_mk, reply_to_message_id=msg_id)
+        await self.bot_api.send_message(
+            chat_id,
+            "🎯 <i>Optional:</i> Use the <b>Public / Private / Forum</b> picker keyboard below anytime, or tap inline filters above!",
+            reply_markup=kb,
+        )
 
     def _hint_from_tg_user(self, u: dict[str, Any]) -> dict[str, Any]:
         uid = u.get("id")
@@ -902,6 +977,36 @@ class BotRouter:
                 include_actions=True, pfp_idx=start_i, pfp_total=total, is_watched=is_w,
             )
             await self.bot_api.edit_rich_message(chat_id, msg.get("message_id"), rich, reply_markup=mk, media_items=photo_items)
+            return
+
+        if action in ("wo", "woref", "wotk"):
+            if uid != self.settings.owner_id:
+                await _ack("🔒 Owner vault only!")
+                return
+            if action == "wotk":
+                await _ack("👻 Running Takeout Left Scan...")
+                own = await self.mtproto.scan_left_channels_takeout()
+                if not own.get("ok"):
+                    await self.bot_api.send_message(chat_id, f"⚠️ <b>Takeout Scan Notice:</b>\n{_esc(own.get('error'))}")
+                    return
+                fk, pg = "left", 0
+            elif action == "woref":
+                await _ack("🔄 Rescanning...")
+                own = await self.mtproto.scan_ownership(force=True)
+                fk, pg = (parts[1] if len(parts) > 1 else "all"), 0
+            else:
+                fk = parts[1] if len(parts) > 1 else "all"
+                pg = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+                await _ack(f"📂 {fk.upper()} p.{pg + 1}")
+                own = await self.mtproto.scan_ownership()
+            if not own.get("ok"):
+                return
+            rich, fb, inline_mk = render_ownership_rich_html(
+                own, filter_key=fk, page=pg, bot_username=self.bot_username, public_url=self.settings.public_url
+            )
+            res_ed = await self.bot_api.edit_rich_message(chat_id, msg.get("message_id"), rich, reply_markup=inline_mk)
+            if not res_ed.get("ok"):
+                await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=inline_mk)
             return
 
         await _ack("⏳ Fetching...")

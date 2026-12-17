@@ -123,6 +123,9 @@ class MtprotoBridge:
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._pfp_meta_cache: dict[str, tuple[float, list[tuple[str, bool]]]] = {}
         self._pfp_blob_cache: dict[tuple[str, int], tuple[float, tuple[bytes, str]]] = {}
+        self._own_cache: tuple[float, dict[str, Any]] | None = None
+        self._channel_hashes: dict[int, int] = {}
+        self._takeout_left_raw: list[Any] = []
 
     async def _ensure_client(self) -> Client | None:
         if not self.enabled:
@@ -649,3 +652,309 @@ class MtprotoBridge:
     async def download_pfps(self, target: int | str, limit: int = 5) -> list[tuple[bytes, str]]:
         batch = await self.get_pfp_batch(target, start=0, count=limit)
         return [(blob, fname) for blob, fname, _ in batch]
+
+    @staticmethod
+    def _format_admin_rights(rights: Any, is_creator: bool) -> list[str]:
+        if is_creator:
+            return ["👑 Full Creator"]
+        if not rights:
+            return []
+        flags = [
+            ("change_info", "Info"),
+            ("post_messages", "Post"),
+            ("edit_messages", "Edit"),
+            ("delete_messages", "Delete"),
+            ("ban_users", "Ban"),
+            ("invite_users", "Invite"),
+            ("pin_messages", "Pin"),
+            ("manage_topics", "Topics"),
+            ("manage_call", "Calls"),
+            ("add_admins", "AddAdmins"),
+            ("anonymous", "Anon"),
+            ("post_stories", "Stories"),
+        ]
+        # Support both raw.types.ChatAdminRights and Pyrogram ChatPrivileges attributes
+        out = []
+        for attr, label in flags:
+            if getattr(rights, attr, False) or getattr(rights, f"can_{attr}", False):
+                out.append(label)
+        return out or ["Admin"]
+
+    def _serialize_owned_chat(self, c: Any, status: str, is_creator: bool, rights_obj: Any = None, source_tag: str = "Dialogs") -> dict[str, Any]:
+        is_channel_obj = bool(getattr(c, "broadcast", False) or getattr(c, "megagroup", False) or getattr(c, "access_hash", None))
+        if hasattr(c, "type") and not hasattr(c, "access_hash"):
+            # Pyrogram high-level Chat fallback
+            ctype = str(c.type).split(".")[-1].lower()
+            chat_id = c.id
+            raw_id = abs(int(str(chat_id).replace("-100", "")))
+            usernames = [c.username] if c.username else []
+            cdate = None
+            dc_id = getattr(getattr(c, "photo", None), "dc_id", None) if getattr(c, "photo", None) else None
+            members = int(getattr(c, "members_count", 0) or 0)
+            boost_lvl = 0
+        else:
+            raw_id = int(c.id)
+            chat_id = int(f"-100{raw_id}") if is_channel_obj else -abs(raw_id)
+            if getattr(c, "access_hash", None):
+                self._channel_hashes[raw_id] = int(c.access_hash)
+            if getattr(c, "broadcast", False):
+                ctype = "channel"
+            elif getattr(c, "forum", False):
+                ctype = "forum"
+            elif getattr(c, "megagroup", False):
+                ctype = "supergroup"
+            else:
+                ctype = "group"
+            usernames = _extract_usernames(c)
+            cdate = getattr(c, "date", None)
+            photo = getattr(c, "photo", None)
+            dc_id = getattr(photo, "dc_id", None) if photo else None
+            members = int(getattr(c, "participants_count", 0) or 0)
+            boost_lvl = int(getattr(c, "level", 0) or 0)
+
+        primary_un = usernames[0] if usernames else None
+        vis = "public" if primary_un else "private"
+        role = "creator" if is_creator else "admin"
+        created_str = datetime.fromtimestamp(cdate, tz=timezone.utc).strftime("%d %b %Y") if cdate else "—"
+
+        return {
+            "chat_id": chat_id,
+            "raw_id": raw_id,
+            "title": getattr(c, "title", "") or "(Untitled Chat)",
+            "username": primary_un,
+            "all_usernames": usernames,
+            "kind": ctype,
+            "visibility": vis,
+            "role": role,
+            "status": status,
+            "is_left": status in ("left", "inactive"),
+            "members_count": members,
+            "dc_id": dc_id,
+            "created_ts": cdate,
+            "created_str": created_str,
+            "boost_level": boost_lvl,
+            "verified": bool(getattr(c, "verified", False)),
+            "scam": bool(getattr(c, "scam", False)),
+            "rights": self._format_admin_rights(rights_obj, is_creator),
+            "sources": [source_tag],
+        }
+
+    async def scan_ownership(self, force: bool = False) -> dict[str, Any]:
+        """Deep audit of Public Owned, Private Owned, Left/Inactive Owned, and Admined Chats."""
+        now = time.time()
+        if not force and self._own_cache and (now - self._own_cache[0]) < 120.0:
+            return self._own_cache[1]
+
+        client = await self._ensure_client()
+        if not client:
+            return {"ok": False, "error": "MTProto bridge is disabled."}
+
+        t0 = time.perf_counter()
+
+        async def _load_dialogs():
+            items = []
+            async for d in client.get_dialogs(limit=500):
+                items.append(d)
+            return items
+
+        pub_res, inact_res, disc_res, dlgs_res = await asyncio.gather(
+            client.invoke(raw.functions.channels.GetAdminedPublicChannels()),
+            client.invoke(raw.functions.channels.GetInactiveChannels()),
+            client.invoke(raw.functions.channels.GetGroupsForDiscussion()),
+            _load_dialogs(),
+            return_exceptions=True,
+        )
+
+        merged: dict[int, dict[str, Any]] = {}
+        active_chat_ids: set[int] = set()
+
+        def _upsert(entry: dict[str, Any]) -> None:
+            cid = entry["chat_id"]
+            existing = merged.get(cid)
+            if not existing:
+                merged[cid] = entry
+                return
+            # Prefer creator over admin, active or explicit left carefully resolved, richer metadata wins
+            for s in entry["sources"]:
+                if s not in existing["sources"]:
+                    existing["sources"].append(s)
+            if entry["role"] == "creator":
+                existing["role"] = "creator"
+                existing["rights"] = ["👑 Full Creator"]
+            elif not existing["rights"] and entry["rights"]:
+                existing["rights"] = entry["rights"]
+            if entry["status"] == "left":
+                existing["status"] = "left"
+                existing["is_left"] = True
+            elif entry["status"] == "active":
+                existing["status"] = "active"
+                existing["is_left"] = False
+            if entry["members_count"] > existing["members_count"]:
+                existing["members_count"] = entry["members_count"]
+            if not existing["created_ts"] and entry["created_ts"]:
+                existing["created_ts"] = entry["created_ts"]
+                existing["created_str"] = entry["created_str"]
+            if not existing["username"] and entry["username"]:
+                existing["username"] = entry["username"]
+                existing["visibility"] = "public"
+            for u in entry["all_usernames"]:
+                if u not in existing["all_usernames"]:
+                    existing["all_usernames"].append(u)
+
+        # 1. Dialogs (active chats)
+        if isinstance(dlgs_res, list):
+            for d in dlgs_res:
+                c = getattr(d, "chat", None)
+                if not c:
+                    continue
+                rc = getattr(c, "_raw", None)
+                is_creator = bool(getattr(c, "is_creator", False) or getattr(rc, "creator", False))
+                adm = getattr(rc, "admin_rights", None) or getattr(c, "privileges", None)
+                is_left = bool(getattr(rc, "left", False))
+                if not is_left:
+                    active_chat_ids.add(c.id)
+                if not (is_creator or adm):
+                    continue
+                raw_obj = rc if rc is not None else c
+                # Keep Pyrogram chat.members_count / id if rc lacks participants_count
+                entry = self._serialize_owned_chat(raw_obj, "left" if is_left else "active", is_creator, adm, "Dialogs")
+                if not entry["members_count"] and getattr(c, "members_count", None):
+                    entry["members_count"] = int(c.members_count)
+                _upsert(entry)
+
+        # 2. Public Owned / Admined (includes left=True public channels!)
+        if not isinstance(pub_res, Exception):
+            for c in getattr(pub_res, "chats", []) or []:
+                is_creator = bool(getattr(c, "creator", False))
+                adm = getattr(c, "admin_rights", None)
+                if not (is_creator or adm):
+                    continue
+                st = "left" if getattr(c, "left", False) else "active"
+                _upsert(self._serialize_owned_chat(c, st, is_creator, adm, "AdminedPublic"))
+
+        # 3. Discussion-eligible Supergroups / Linked Groups
+        if not isinstance(disc_res, Exception):
+            for c in getattr(disc_res, "chats", []) or []:
+                is_creator = bool(getattr(c, "creator", False))
+                adm = getattr(c, "admin_rights", None)
+                if not (is_creator or adm):
+                    continue
+                st = "left" if getattr(c, "left", False) else ("active" if int(f"-100{c.id}") in active_chat_ids else "inactive")
+                _upsert(self._serialize_owned_chat(c, st, is_creator, adm, "DiscussionGroups"))
+
+        # 4. Inactive / Left Channels (often reveals private & public channels you left/archived!)
+        if not isinstance(inact_res, Exception):
+            for c in getattr(inact_res, "chats", []) or []:
+                is_creator = bool(getattr(c, "creator", False))
+                adm = getattr(c, "admin_rights", None)
+                if not (is_creator or adm):
+                    continue
+                cid_norm = int(f"-100{c.id}")
+                st = "left" if getattr(c, "left", False) else ("active" if cid_norm in active_chat_ids else "inactive")
+                _upsert(self._serialize_owned_chat(c, st, is_creator, adm, "InactiveChannels"))
+
+        # 5. Any cached Takeout Left Channels from explicit scan_left_channels_takeout()
+        for c in self._takeout_left_raw:
+            is_creator = bool(getattr(c, "creator", False))
+            adm = getattr(c, "admin_rights", None)
+            if not (is_creator or adm):
+                continue
+            _upsert(self._serialize_owned_chat(c, "left", is_creator, adm, "TakeoutLeft"))
+
+        items = sorted(merged.values(), key=lambda x: (x["created_ts"] or 0), reverse=True)
+
+        left_owned = [x for x in items if x["role"] == "creator" and x["is_left"]]
+        pub_owned = [x for x in items if x["role"] == "creator" and not x["is_left"] and x["visibility"] == "public"]
+        priv_owned = [x for x in items if x["role"] == "creator" and not x["is_left"] and x["visibility"] == "private"]
+        admined = [x for x in items if x["role"] == "admin"]
+
+        # Count how many public owned+admined slots occupy Telegram's public link quota
+        pub_slots = sum(1 for x in items if x["role"] == "creator" and x["visibility"] == "public")
+
+        payload = {
+            "ok": True,
+            "latency_ms": max(1, round((time.perf_counter() - t0) * 1000)),
+            "takeout_scanned": bool(self._takeout_left_raw),
+            "summary": {
+                "total": len(items),
+                "public_owned": len(pub_owned),
+                "private_owned": len(priv_owned),
+                "left_owned": len(left_owned),
+                "left_owned_public": sum(1 for x in left_owned if x["visibility"] == "public"),
+                "left_owned_private": sum(1 for x in left_owned if x["visibility"] == "private"),
+                "admined": len(admined),
+                "admined_left": sum(1 for x in admined if x["is_left"]),
+                "public_slots_used": pub_slots,
+            },
+            "items": items,
+            "left_owned": left_owned,
+            "public_owned": pub_owned,
+            "private_owned": priv_owned,
+            "admined": admined,
+        }
+        self._own_cache = (time.time(), payload)
+        return payload
+
+    async def scan_left_channels_takeout(self) -> dict[str, Any]:
+        """Use Telegram Takeout + channels.GetLeftChannels to uncover ALL left owned/admined chats."""
+        client = await self._ensure_client()
+        if not client:
+            return {"ok": False, "error": "MTProto bridge not connected."}
+        try:
+            tk = await client.invoke(raw.functions.account.InitTakeoutSession(message_channels=True, message_megagroups=True))
+        except Exception as e:
+            msg = str(e)
+            if "TAKEOUT_INIT_DELAY" in msg:
+                return {
+                    "ok": False,
+                    "needs_approval": True,
+                    "error": f"Telegram requires approval in your `777000` Service Chat ({msg}). Open Telegram's message from Telegram (777000), tap Allow Export, then re-run!",
+                }
+            return {"ok": False, "error": msg}
+
+        collected: list[Any] = []
+        try:
+            offset = 0
+            for _ in range(15):
+                res = await client.invoke(
+                    raw.functions.InvokeWithTakeout(
+                        takeout_id=tk.id,
+                        query=raw.functions.channels.GetLeftChannels(offset=offset),
+                    )
+                )
+                chats = getattr(res, "chats", []) or []
+                if not chats:
+                    break
+                collected.extend(chats)
+                offset += len(chats)
+                total = getattr(res, "count", None)
+                if total is not None and len(collected) >= total:
+                    break
+        finally:
+            try:
+                await client.invoke(raw.functions.account.FinishTakeoutSession(success=True))
+            except Exception:
+                pass
+
+        self._takeout_left_raw = collected
+        self._own_cache = None
+        return await self.scan_ownership(force=True)
+
+    async def rejoin_channel(self, chat_id: int) -> dict[str, Any]:
+        """Attempt to rejoin one of the Owner's own Left Channels/Supergroups using cached access_hash."""
+        client = await self._ensure_client()
+        if not client:
+            return {"ok": False, "error": "MTProto not connected."}
+        raw_id = abs(int(str(chat_id).replace("-100", "")))
+        if raw_id not in self._channel_hashes:
+            await self.scan_ownership(force=True)
+        ah = self._channel_hashes.get(raw_id)
+        try:
+            if ah:
+                await client.invoke(raw.functions.channels.JoinChannel(channel=raw.types.InputChannel(channel_id=raw_id, access_hash=ah)))
+            else:
+                await client.join_chat(chat_id)
+            self._own_cache = None
+            return {"ok": True, "chat_id": chat_id}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}

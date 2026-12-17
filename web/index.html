@@ -307,14 +307,47 @@
         <div class="card-h">📖 Bot Commands &amp; Capabilities</div>
         <table class="kv-table">
           <tr><th>/start</th><td>Colored Peer Picker (User, Bot, Group, Channel, Contact, Geo)</td></tr>
-          <tr><th>/info [target]</th><td>Full Bordered Rich HTML Dossier + Multi-PFP + Risk Score</td></tr>
-          <tr><th>/id</th><td>Chat, Topic, Message, Reply &amp; Forward Origin IDs</td></tr>
+          <tr><th>/info [target]</th><td>Full Bordered Rich HTML Dossier + Inline PFP Flip + Risk</td></tr>
+          <tr><th>/whatiown</th><td>Public Owned, Private Owned, Left Owned &amp; Admined Vault</td></tr>
+          <tr><th>/history [target]</th><td>SangMata+ Name, @Username, Bio &amp; PFP Change Log</td></tr>
+          <tr><th>/track [target]</th><td>Real-Time Change DM Alerts (/untrack, /watchlist)</td></tr>
           <tr><th>/compare a b</th><td>Age Gap, DC Match &amp; Trust Comparison</td></tr>
-          <tr><th>/history [target]</th><td>Name, @Username, Bio &amp; PFP Change Log</td></tr>
           <tr><th>/risk [target]</th><td>Automated Trust &amp; Risk Radar (0–100)</td></tr>
           <tr><th>/pfp [target]</th><td>HD Multi-PFP Media Album Downloader</td></tr>
+          <tr><th>/vcard · /ping</th><td>Downloadable .vcf Card &amp; Live Latency Telemetry</td></tr>
           <tr><th>Inline Mode</th><td>Type <span class="mono">@GalacticIntel_bot query</span> in any chat</td></tr>
         </table>
+      </div>
+    </div>
+
+    <!-- TAB 5: OWNER WHAT-I-OWN EMPIRE VAULT -->
+    <div class="section" id="tab-empire">
+      <div class="kpi-grid">
+        <div class="kpi"><div class="kpi-v" id="ePub">0</div><div class="kpi-l">🌐 Public Own</div></div>
+        <div class="kpi"><div class="kpi-v" id="ePriv">0</div><div class="kpi-l">🔒 Private Own</div></div>
+        <div class="kpi"><div class="kpi-v" id="eLeft" style="color:var(--red);">0</div><div class="kpi-l">👻 Left Owned</div></div>
+      </div>
+      <div class="card">
+        <div class="card-h">
+          <span>👑 What I Own &amp; Left Channels</span>
+          <span class="chip-row" style="margin:0;">
+            <button class="btn ghost sm" onclick="loadEmpire(true)">🔄 Rescan</button>
+            <button class="btn red sm" onclick="runTakeoutLeft()">👻 Takeout Left</button>
+          </span>
+        </div>
+        <div class="search-row" style="margin-bottom:8px;">
+          <input class="input" id="empireSearch" placeholder="Search title, @username, -100chat_id…" oninput="renderEmpire()" />
+        </div>
+        <div class="chip-row" id="empireFilters" style="margin-bottom:10px;">
+          <button class="btn sm" data-ef="all" onclick="setEmpireFilter('all', this)">All</button>
+          <button class="btn ghost sm" data-ef="left" onclick="setEmpireFilter('left', this)">👻 Left / Inactive</button>
+          <button class="btn ghost sm" data-ef="pub" onclick="setEmpireFilter('pub', this)">🌐 Public</button>
+          <button class="btn ghost sm" data-ef="priv" onclick="setEmpireFilter('priv', this)">🔒 Private</button>
+          <button class="btn ghost sm" data-ef="admin" onclick="setEmpireFilter('admin', this)">🛡️ Admined</button>
+          <button class="btn ghost sm" onclick="exportEmpire('csv')">CSV</button>
+          <button class="btn ghost sm" onclick="exportEmpire('json')">JSON</button>
+        </div>
+        <div id="empireList"><span style="font-size:12px; color:var(--muted);">Loading your Telegram channels &amp; groups…</span></div>
       </div>
     </div>
 
@@ -364,6 +397,7 @@
     <button class="tab-btn active" data-tab="inspect" onclick="switchTab('inspect')"><span class="ico">🔍</span><span>Inspect</span></button>
     <button class="tab-btn" data-tab="compare" onclick="switchTab('compare')"><span class="ico">⚖️</span><span>Compare</span></button>
     <button class="tab-btn" data-tab="tools" onclick="switchTab('tools')"><span class="ico">📖</span><span>Guide</span></button>
+    <button class="tab-btn" id="empireTabBtn" data-tab="empire" style="display:none;" onclick="switchTab('empire')"><span class="ico">🏰</span><span>Empire</span></button>
     <button class="tab-btn" id="adminTabBtn" data-tab="admin" style="display:none;" onclick="switchTab('admin')"><span class="ico">👑</span><span>Studio</span></button>
   </nav>
 
@@ -414,6 +448,7 @@
       document.getElementById("tab-" + name)?.classList.add("active");
       document.querySelector(`.tab-btn[data-tab="${name}"]`)?.classList.add("active");
       if (name === "admin") loadAdminOverview();
+      if (name === "empire") loadEmpire(false);
     }
 
     function quickLookup(q) {
@@ -689,6 +724,100 @@
       catch (e) { toast(e.message); }
     }
 
+    let EMPIRE_DATA = null;
+    let EMPIRE_FILTER = "all";
+
+    async function loadEmpire(refresh = false) {
+      try {
+        const res = await api(`/api/owner/whatiown?refresh=${refresh ? "true" : "false"}`);
+        if (!res.ok) return toast(res.error || "Failed to scan ownership");
+        EMPIRE_DATA = res;
+        document.getElementById("ePub").textContent = res.summary?.public_owned || 0;
+        document.getElementById("ePriv").textContent = res.summary?.private_owned || 0;
+        document.getElementById("eLeft").textContent = res.summary?.left_owned || 0;
+        renderEmpire();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function runTakeoutLeft() {
+      toast("👻 Running Telegram Takeout Left Scan…");
+      try {
+        const res = await api("/api/owner/whatiown/takeout", { method: "POST" });
+        if (!res.ok) return toast(res.error || "Takeout failed");
+        EMPIRE_DATA = res;
+        renderEmpire();
+        toast("👻 Takeout Left Scan complete!");
+      } catch (e) { toast(e.message); }
+    }
+
+    async function rejoinOwned(chatId) {
+      try {
+        const res = await api("/api/owner/whatiown/rejoin", { method: "POST", body: JSON.stringify({ chat_id: chatId }) });
+        if (!res.ok) return toast(res.error || "Could not rejoin");
+        toast("🟢 Rejoined channel! Rescanning…");
+        loadEmpire(true);
+      } catch (e) { toast(e.message); }
+    }
+
+    function setEmpireFilter(fk, btn) {
+      EMPIRE_FILTER = fk;
+      document.querySelectorAll("#empireFilters button[data-ef]").forEach(b => {
+        b.className = b.dataset.ef === fk ? "btn sm" : "btn ghost sm";
+      });
+      renderEmpire();
+    }
+
+    function renderEmpire() {
+      if (!EMPIRE_DATA) return;
+      const map = {
+        all: EMPIRE_DATA.items || [],
+        left: EMPIRE_DATA.left_owned || [],
+        pub: EMPIRE_DATA.public_owned || [],
+        priv: EMPIRE_DATA.private_owned || [],
+        admin: EMPIRE_DATA.admined || [],
+      };
+      const q = (document.getElementById("empireSearch")?.value || "").trim().toLowerCase();
+      let list = map[EMPIRE_FILTER] || map.all;
+      if (q) {
+        list = list.filter(x =>
+          (x.title || "").toLowerCase().includes(q) ||
+          (x.username || "").toLowerCase().includes(q) ||
+          String(x.chat_id || "").includes(q)
+        );
+      }
+      document.getElementById("empireList").innerHTML = list.map(ch => {
+        const vis = ch.visibility === "public" ? "🌐 Pub" : "🔒 Priv";
+        const st = ch.status === "left" ? "👻 Left" : (ch.status === "inactive" ? "🗃️ Inactive" : "🟢 Active");
+        const role = ch.role === "creator" ? "👑 Owner" : "🛡️ Admin";
+        const qTarget = ch.username ? ("@" + ch.username) : String(ch.chat_id);
+        return `
+          <div class="set-row">
+            <div style="min-width:0; flex:1;">
+              <div class="set-lbl">${esc(ch.title)}</div>
+              <div class="set-sub mono">${ch.username ? "@" + esc(ch.username) + " · " : ""}${esc(ch.chat_id)} · ${vis} · ${st} · ${role}${ch.members_count ? " · " + Number(ch.members_count).toLocaleString() + "m" : ""}</div>
+            </div>
+            <div class="chip-row" style="margin:0; flex-shrink:0;">
+              ${ch.is_left ? `<button class="btn green sm" onclick="rejoinOwned(${Number(ch.chat_id)})">🚪 Rejoin</button>` : ""}
+              <button class="btn ghost sm" onclick="quickOpen('${esc(qTarget)}')">🔍</button>
+            </div>
+          </div>`;
+      }).join("") || `<div style="font-size:12px; color:var(--muted);">No matching chats in this filter.</div>`;
+    }
+
+    function exportEmpire(fmt) {
+      if (!EMPIRE_DATA) return toast("Load Empire first");
+      const rows = EMPIRE_DATA.items || [];
+      if (fmt === "json") return copyVal(JSON.stringify(rows, null, 2));
+      const hdr = "chat_id,title,username,kind,visibility,role,status,members,created";
+      const csv = [hdr, ...rows.map(r => [
+        r.chat_id,
+        `"${String(r.title||"").replace(/"/g,'""')}"`,
+        r.username || "",
+        r.kind, r.visibility, r.role, r.status, r.members_count, `"${r.created_str||""}"`
+      ].join(","))].join("\n");
+      copyVal(csv);
+    }
+
     (async function boot() {
       if (!getInitData()) {
         document.getElementById("authNotice").style.display = "block";
@@ -707,9 +836,11 @@
         document.getElementById("hdrBadge").textContent = ME.is_owner ? "👑 Owner" : (ME.is_admin ? "🛡️ Admin" : "🌌 Explorer");
         document.getElementById("engineBadge").textContent = ME.mtproto_enabled ? "Bot API 10.5 + MTProto" : "Bot API 10.5";
         if (ME.is_admin) document.getElementById("adminTabBtn").style.display = "flex";
+        if (ME.is_owner) document.getElementById("empireTabBtn").style.display = "flex";
 
         const qs = new URLSearchParams(location.search);
         if (qs.get("tab") === "admin" && ME.is_admin) switchTab("admin");
+        else if (qs.get("tab") === "empire" && ME.is_owner) switchTab("empire");
         else if (qs.get("q")) {
           document.getElementById("lookupInput").value = qs.get("q");
           runLookup();

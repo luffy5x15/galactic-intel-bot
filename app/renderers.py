@@ -68,6 +68,7 @@ def build_peer_picker_keyboard(public_url: str = "") -> dict[str, Any]:
         [
             {"text": "📱 Share Contact", "request_contact": True},
             {"text": "📍 Share Location", "request_location": True},
+            {"text": "👑 What I Own", "style": "primary"},
             {"text": "🪪 My Intel", "style": "danger"},
         ],
     ]
@@ -75,6 +76,126 @@ def build_peer_picker_keyboard(public_url: str = "") -> dict[str, Any]:
         rows.append([
             {"text": "🌌 Open Galactic Studio (WebApp)", "style": "primary", "web_app": {"url": public_url}}
         ])
+    return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
+
+
+_MIN_ADMIN_RIGHTS = {
+    "is_anonymous": False,
+    "can_manage_chat": True,
+    "can_delete_messages": False,
+    "can_manage_video_chats": False,
+    "can_restrict_members": False,
+    "can_promote_members": False,
+    "can_change_info": False,
+    "can_invite_users": False,
+    "can_post_stories": False,
+    "can_edit_stories": False,
+    "can_delete_stories": False,
+}
+
+
+def build_ownership_picker_keyboard(public_url: str = "") -> dict[str, Any]:
+    rows: list[list[dict[str, Any]]] = [
+        [
+            {
+                "text": "🌐 Public Owned Channels",
+                "style": "primary",
+                "request_chat": {
+                    "request_id": 11,
+                    "chat_is_channel": True,
+                    "chat_is_created": True,
+                    "chat_has_username": True,
+                    "request_title": True,
+                    "request_username": True,
+                    "request_photo": True,
+                },
+            },
+            {
+                "text": "🔒 Private Owned Channels",
+                "style": "danger",
+                "request_chat": {
+                    "request_id": 12,
+                    "chat_is_channel": True,
+                    "chat_is_created": True,
+                    "chat_has_username": False,
+                    "request_title": True,
+                    "request_username": True,
+                    "request_photo": True,
+                },
+            },
+        ],
+        [
+            {
+                "text": "🌐 Public Owned Groups",
+                "style": "success",
+                "request_chat": {
+                    "request_id": 13,
+                    "chat_is_channel": False,
+                    "chat_is_created": True,
+                    "chat_has_username": True,
+                    "request_title": True,
+                    "request_username": True,
+                    "request_photo": True,
+                },
+            },
+            {
+                "text": "🔒 Private Owned Groups",
+                "style": "danger",
+                "request_chat": {
+                    "request_id": 14,
+                    "chat_is_channel": False,
+                    "chat_is_created": True,
+                    "chat_has_username": False,
+                    "request_title": True,
+                    "request_username": True,
+                    "request_photo": True,
+                },
+            },
+        ],
+        [
+            {
+                "text": "📬 Owned Forums",
+                "style": "primary",
+                "request_chat": {
+                    "request_id": 15,
+                    "chat_is_channel": False,
+                    "chat_is_created": True,
+                    "chat_is_forum": True,
+                    "request_title": True,
+                    "request_username": True,
+                    "request_photo": True,
+                },
+            },
+            {
+                "text": "🛡️ Admined Channels",
+                "request_chat": {
+                    "request_id": 16,
+                    "chat_is_channel": True,
+                    "user_administrator_rights": _MIN_ADMIN_RIGHTS,
+                    "request_title": True,
+                    "request_username": True,
+                    "request_photo": True,
+                },
+            },
+            {
+                "text": "🛡️ Admined Groups",
+                "request_chat": {
+                    "request_id": 17,
+                    "chat_is_channel": False,
+                    "user_administrator_rights": _MIN_ADMIN_RIGHTS,
+                    "request_title": True,
+                    "request_username": True,
+                    "request_photo": True,
+                },
+            },
+        ],
+        [
+            {"text": "🔙 Main Peer Picker"},
+            {"text": "👑 What I Own", "style": "success"},
+        ],
+    ]
+    if public_url:
+        rows[-1].insert(1, {"text": "🏰 Empire Vault", "style": "primary", "web_app": {"url": f"{public_url}?tab=empire"}})
     return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
 
 
@@ -552,3 +673,116 @@ def render_geo_rich_html(lat: float, lon: float, title: str = "", bot_username: 
         ]]
     }
     return rich, fb, markup
+
+
+def render_ownership_rich_html(
+    own_data: dict[str, Any],
+    filter_key: str = "all",
+    page: int = 0,
+    per_page: int = 10,
+    bot_username: str = "GalacticIntel_bot",
+    public_url: str = "",
+) -> tuple[str, str, dict[str, Any]]:
+    s = own_data.get("summary") or {}
+    buckets = {
+        "left": own_data.get("left_owned") or [],
+        "pub": own_data.get("public_owned") or [],
+        "priv": own_data.get("private_owned") or [],
+        "admin": own_data.get("admined") or [],
+        "all": own_data.get("items") or [],
+    }
+    labels = {
+        "left": "👻 Left / Inactive Owned",
+        "pub": "🌐 Public Owned",
+        "priv": "🔒 Private Owned",
+        "admin": "🛡️ Admined Chats",
+        "all": "👑 All Owned & Admined",
+    }
+    active_list = buckets.get(filter_key, buckets["all"])
+    total_items = len(active_list)
+    total_pages = max(1, (total_items + per_page - 1) // per_page)
+    cur_page = max(0, min(page, total_pages - 1))
+    page_slice = active_list[cur_page * per_page : (cur_page + 1) * per_page]
+
+    sum_rows = (
+        f"<tr><td>🌐 <b>Public Owned</b></td><td><code>{s.get('public_owned', 0)}</code> (Public Links Used: <code>{s.get('public_slots_used', 0)}</code>)</td></tr>"
+        f"<tr><td>🔒 <b>Private Owned</b></td><td><code>{s.get('private_owned', 0)}</code></td></tr>"
+        f"<tr><td>👻 <b>Left / Inactive Owned</b></td><td><code>{s.get('left_owned', 0)}</code> (Public: <code>{s.get('left_owned_public', 0)}</code> · Private: <code>{s.get('left_owned_private', 0)}</code>)</td></tr>"
+        f"<tr><td>🛡️ <b>Admined Chats</b></td><td><code>{s.get('admined', 0)}</code> (Left: <code>{s.get('admined_left', 0)}</code>)</td></tr>"
+    )
+    summary_tbl = f"<table bordered striped compact><caption>📊 Account Ownership Breakdown · ⚡ {own_data.get('latency_ms', 0)} ms</caption><tr><th>Category</th><th>Count</th></tr>{sum_rows}</table>"
+
+    item_rows = []
+    for idx, ch in enumerate(page_slice, cur_page * per_page + 1):
+        title_e = _esc(ch.get("title") or "Untitled")
+        cid = ch.get("chat_id")
+        raw_id = ch.get("raw_id")
+        un = ch.get("username")
+        if un:
+            link_html = f'<a href="https://t.me/{_esc(un)}"><b>{title_e}</b></a><br><code>@{_esc(un)}</code> · <code>{cid}</code>'
+        else:
+            link_html = f'<a href="https://t.me/c/{raw_id}/1"><b>{title_e}</b></a><br><code>{cid}</code>'
+
+        st_badge = "👻 Left" if ch["status"] == "left" else ("🗃️ Inactive" if ch["status"] == "inactive" else "🟢 Active")
+        vis_badge = "🌐 Pub" if ch["visibility"] == "public" else "🔒 Priv"
+        kind_ico = "📢" if ch["kind"] == "channel" else ("📬" if ch["kind"] == "forum" else "👥")
+        role_txt = "👑 Owner" if ch["role"] == "creator" else ("🛡️ " + _esc(", ".join(ch.get("rights") or ["Admin"])))
+        mem_txt = f"<code>{int(ch.get('members_count') or 0):,}</code>" if ch.get("members_count") else "—"
+        item_rows.append(
+            f"<tr><td><code>{idx}</code></td><td>{kind_ico} {link_html}</td>"
+            f"<td>{st_badge}<br>{vis_badge}</td><td>{mem_txt}</td><td>{role_txt}<br><small>{_esc(ch.get('created_str', '—'))}</small></td></tr>"
+        )
+
+    if item_rows:
+        items_tbl = (
+            f"<table bordered striped compact><caption>{_esc(labels.get(filter_key, 'All'))} · Page {cur_page + 1}/{total_pages} ({total_items} items)</caption>"
+            f"<tr><th>#</th><th>Chat &amp; Handle / ID</th><th>State</th><th>Members</th><th>Role &amp; Created</th></tr>{''.join(item_rows)}</table>"
+        )
+    else:
+        items_tbl = f"<p>⬜ No chats in <b>{_esc(labels.get(filter_key, filter_key))}</b>. Tap <b>👻 Takeout Left Scan</b> below if searching archived left channels!</p>"
+
+    takeout_note = (
+        "<p><i>✅ Deep Takeout Left-Channel Archive merged cleanly!</i></p>"
+        if own_data.get("takeout_scanned")
+        else "<p><i>💡 Showing Dialogs + AdminedPublic + Inactive + DiscussionGroups. Tap <b>👻 Takeout Left Scan</b> for complete account-wide left-channel history.</i></p>"
+    )
+    rich = (
+        f"<h3>👑 Galactic What I Own &amp; Left-Channel Vault</h3>"
+        f"{summary_tbl}{items_tbl}{takeout_note}"
+        f"<footer>🌌 @{_esc(bot_username)} · Ownership Intelligence</footer>"
+    )
+
+    fb_lines = [
+        f"👑 <b>Galactic Ownership Vault — {_esc(labels.get(filter_key, 'All'))}</b>",
+        f"🌐 Public Owned: <b>{s.get('public_owned', 0)}</b> | 🔒 Private Owned: <b>{s.get('private_owned', 0)}</b> | 👻 Left Owned: <b>{s.get('left_owned', 0)}</b> | 🛡️ Admined: <b>{s.get('admined', 0)}</b>\n",
+    ]
+    for idx, ch in enumerate(page_slice, cur_page * per_page + 1):
+        tag = f"@{ch['username']}" if ch.get("username") else f"<code>{ch['chat_id']}</code>"
+        fb_lines.append(f"{idx}. <b>{_esc(ch['title'])}</b> [{ch['status']}/{ch['visibility']}] — {tag}")
+    fallback = "\n".join(fb_lines)
+
+    kb_rows: list[list[dict[str, Any]]] = [
+        [
+            {"text": f"👻 Left ({s.get('left_owned', 0)})", "callback_data": "wo:left:0", "style": "danger" if filter_key == "left" else "primary"},
+            {"text": f"🌐 Pub ({s.get('public_owned', 0)})", "callback_data": "wo:pub:0", "style": "success" if filter_key == "pub" else "primary"},
+            {"text": f"🔒 Priv ({s.get('private_owned', 0)})", "callback_data": "wo:priv:0", "style": "success" if filter_key == "priv" else "primary"},
+            {"text": f"🛡️ Adm ({s.get('admined', 0)})", "callback_data": "wo:admin:0"},
+        ]
+    ]
+    nav_row: list[dict[str, Any]] = []
+    if cur_page > 0:
+        nav_row.append({"text": "◀️ Prev", "callback_data": f"wo:{filter_key}:{cur_page - 1}"})
+    nav_row.append({"text": f"📋 All ({s.get('total', 0)})", "callback_data": "wo:all:0"})
+    if cur_page + 1 < total_pages:
+        nav_row.append({"text": "Next ▶️", "callback_data": f"wo:{filter_key}:{cur_page + 1}"})
+    kb_rows.append(nav_row)
+
+    act_row: list[dict[str, Any]] = [
+        {"text": "👻 Takeout Left Scan", "callback_data": "wotk", "style": "danger"},
+        {"text": "🔄 Rescan", "callback_data": f"woref:{filter_key}", "style": "success"},
+    ]
+    if public_url:
+        act_row.append({"text": "🏰 Empire App", "web_app": {"url": f"{public_url}?tab=empire"}, "style": "primary"})
+    kb_rows.append(act_row)
+
+    return rich, fallback, {"inline_keyboard": kb_rows}

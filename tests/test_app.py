@@ -244,6 +244,60 @@ def run_tests():
             })
             ping_html = [p for m, p in captured_calls if m == "sendRichMessage"][-1]["rich_message"]["html"]
             assert "Galactic Telemetry" in ping_html
+
+            # 9. WhatIOwn & Left Channels RBAC + Deep Scan + Universal Picker Tests
+            assert client.get("/api/owner/whatiown", headers=user_hdr).status_code == 403
+            assert client.post("/api/owner/whatiown/takeout", headers=user_hdr).status_code == 403
+            assert client.post("/api/owner/whatiown/rejoin", json={"chat_id": -1001}, headers=user_hdr).status_code == 403
+
+            orig_scan_own = app_main.mtproto.scan_ownership
+            async def mock_scan_own(force=False):
+                return {
+                    "ok": True, "latency_ms": 12, "takeout_scanned": False,
+                    "summary": {"total": 3, "public_owned": 1, "private_owned": 1, "left_owned": 1, "left_owned_public": 0, "left_owned_private": 1, "admined": 0, "admined_left": 0, "public_slots_used": 1},
+                    "items": [
+                        {"chat_id": -100111, "raw_id": 111, "title": "Left Private Ch", "username": None, "kind": "channel", "visibility": "private", "role": "creator", "status": "left", "is_left": True, "members_count": 42, "created_str": "01 Jan 2025", "rights": ["👑 Full Creator"]},
+                        {"chat_id": -100222, "raw_id": 222, "title": "Public Ch", "username": "pub_ch", "kind": "channel", "visibility": "public", "role": "creator", "status": "active", "is_left": False, "members_count": 500, "created_str": "02 Jan 2025", "rights": ["👑 Full Creator"]},
+                        {"chat_id": -100333, "raw_id": 333, "title": "Priv Grp", "username": None, "kind": "supergroup", "visibility": "private", "role": "creator", "status": "active", "is_left": False, "members_count": 15, "created_str": "03 Jan 2025", "rights": ["👑 Full Creator"]},
+                    ],
+                    "left_owned": [{"chat_id": -100111, "raw_id": 111, "title": "Left Private Ch", "username": None, "kind": "channel", "visibility": "private", "role": "creator", "status": "left", "is_left": True, "members_count": 42, "created_str": "01 Jan 2025", "rights": ["👑 Full Creator"]}],
+                    "public_owned": [{"chat_id": -100222, "raw_id": 222, "title": "Public Ch", "username": "pub_ch", "kind": "channel", "visibility": "public", "role": "creator", "status": "active", "is_left": False, "members_count": 500, "created_str": "02 Jan 2025", "rights": ["👑 Full Creator"]}],
+                    "private_owned": [{"chat_id": -100333, "raw_id": 333, "title": "Priv Grp", "username": None, "kind": "supergroup", "visibility": "private", "role": "creator", "status": "active", "is_left": False, "members_count": 15, "created_str": "03 Jan 2025", "rights": ["👑 Full Creator"]}],
+                    "admined": [],
+                }
+            app_main.mtproto.scan_ownership = mock_scan_own
+            try:
+                own_res = client.get("/api/owner/whatiown", headers=owner_hdr)
+                assert own_res.status_code == 200 and own_res.json()["summary"]["left_owned"] == 1
+
+                # Non-owner gets Universal 7-Category Picker, NOT Owner's private chats!
+                post_upd({
+                    "update_id": 204,
+                    "message": {
+                        "message_id": 14,
+                        "chat": {"id": 123456789, "type": "private"},
+                        "from": {"id": 123456789, "first_name": "Guest"},
+                        "text": "/whatiown",
+                    },
+                })
+                guest_msg = [p for m, p in captured_calls if m == "sendRichMessage"][-1]
+                assert "Left Private Ch" not in guest_msg["rich_message"]["html"]
+                assert "Public Owned Channels" in json.dumps(guest_msg["reply_markup"])
+
+                # Owner gets Deep Ownership Vault with Left / Private / Public tabs!
+                post_upd({
+                    "update_id": 205,
+                    "message": {
+                        "message_id": 15,
+                        "chat": {"id": 5137934602, "type": "private"},
+                        "from": {"id": 5137934602, "first_name": "Luffy"},
+                        "text": "/whatiown",
+                    },
+                })
+                owner_msg = [p for m, p in captured_calls if m == "sendRichMessage"][-1]
+                assert "Left Private Ch" in owner_msg["rich_message"]["html"] and "Galactic What I Own" in owner_msg["rich_message"]["html"]
+            finally:
+                app_main.mtproto.scan_ownership = orig_scan_own
         finally:
             app_main.bot_api.call = orig_call
             app_main.bot_api.download_file_by_id = orig_dl
