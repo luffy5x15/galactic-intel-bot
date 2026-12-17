@@ -121,6 +121,8 @@ class MtprotoBridge:
         self._warm_lock = asyncio.Lock()
         self._last_warm_ts: float = 0.0
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._pfp_meta_cache: dict[str, tuple[float, list[tuple[str, bool]]]] = {}
+        self._pfp_blob_cache: dict[tuple[str, int], tuple[float, tuple[bytes, str]]] = {}
 
     async def _ensure_client(self) -> Client | None:
         if not self.enabled:
@@ -540,31 +542,110 @@ class MtprotoBridge:
             "flags": [],
         }
 
-    async def download_pfps(self, target: int | str, limit: int = 5) -> list[tuple[bytes, str]]:
+    @staticmethod
+    def _read_downloaded_bytes(res: Any, default_is_vid: bool = False) -> tuple[bytes, str] | None:
+        try:
+            if isinstance(res, io.BytesIO):
+                blob = res.getvalue()
+                fname = getattr(res, "name", "") or ""
+            elif isinstance(res, (bytes, bytearray)):
+                blob = bytes(res)
+                fname = ""
+            else:
+                return None
+            if not blob:
+                return None
+            ext = "mp4" if (fname.endswith(".mp4") or default_is_vid) else "jpg"
+            return blob, ext
+        finally:
+            if isinstance(res, io.BytesIO):
+                res.close()
+
+    async def _get_pfp_meta_list(self, target: int | str, min_count: int = 25) -> list[tuple[str, bool]]:
+        norm_key = str(target).strip().lstrip("@").lower()
+        now = time.time()
+        hit = self._pfp_meta_cache.get(norm_key)
+        if hit and (now - hit[0]) < self.cache_ttl and (len(hit[1]) >= min_count or hit[0] > 0 and min_count <= 25):
+            # If user didn't ask past cached size, reuse immediately
+            if min_count <= len(hit[1]) or len(hit[1]) < 25:
+                return hit[1]
+
         client = await self._ensure_client()
         if not client:
             return []
-        results: list[tuple[bytes, str]] = []
+
+        items: list[tuple[str, bool]] = []
+        target_arg: int | str = int(target) if isinstance(target, str) and target.strip().lstrip("-").isdigit() else target
+        lim = max(25, min(200, min_count + 15))
         try:
-            idx = 0
-            async for photo in client.get_chat_photos(target, limit=limit):
-                res = await client.download_media(photo.file_id, in_memory=True)
-                try:
-                    if isinstance(res, io.BytesIO):
-                        blob = res.getvalue()
-                        fname = getattr(res, "name", "") or ""
-                    elif isinstance(res, (bytes, bytearray)):
-                        blob = bytes(res)
-                        fname = ""
-                    else:
-                        continue
-                    if blob:
-                        idx += 1
-                        ext = "mp4" if fname.endswith(".mp4") else "jpg"
-                        results.append((blob, f"pfp_{idx}.{ext}"))
-                finally:
-                    if isinstance(res, io.BytesIO):
-                        res.close()
+            async for photo in client.get_chat_photos(target_arg, limit=lim):
+                fid = getattr(photo, "file_id", None)
+                if not fid:
+                    continue
+                is_vid = bool(getattr(photo, "video_sizes", None))
+                items.append((fid, is_vid))
         except Exception as e:
-            print(f"[MTProto] download_pfps({target}) err: {e}")
-        return results
+            print(f"[MTProto] _get_pfp_meta_list({target}) err: {e}")
+        if items:
+            if len(self._pfp_meta_cache) > 250:
+                self._pfp_meta_cache.clear()
+            self._pfp_meta_cache[norm_key] = (now, items)
+        return items
+
+    async def get_pfp_at(self, target: int | str, index: int = 0) -> tuple[bytes, str, int, int] | None:
+        """Fetch and cache a single PFP (photo or video) at zero-based index."""
+        norm_key = str(target).strip().lstrip("@").lower()
+        req_count = max(1, index + 2) if index >= 0 else 1
+        meta_list = await self._get_pfp_meta_list(target, min_count=req_count)
+        if not meta_list:
+            return None
+
+        total = len(meta_list)
+        actual_idx = index % total
+        now = time.time()
+        blob_key = (norm_key, actual_idx)
+        cached = self._pfp_blob_cache.get(blob_key)
+        if cached and (now - cached[0]) < self.cache_ttl:
+            blob, fname = cached[1]
+            return blob, fname, actual_idx, total
+
+        client = await self._ensure_client()
+        if not client:
+            return None
+
+        fid, is_vid = meta_list[actual_idx]
+        try:
+            res = await client.download_media(fid, in_memory=True)
+            parsed = self._read_downloaded_bytes(res, default_is_vid=is_vid)
+            if not parsed:
+                return None
+            blob, ext = parsed
+            fname = f"pfp_{actual_idx + 1}.{ext}"
+            if len(self._pfp_blob_cache) > 120:
+                oldest = sorted(self._pfp_blob_cache.items(), key=lambda kv: kv[1][0])[:40]
+                for k, _ in oldest:
+                    self._pfp_blob_cache.pop(k, None)
+            self._pfp_blob_cache[blob_key] = (now, (blob, fname))
+            return blob, fname, actual_idx, total
+        except Exception as e:
+            print(f"[MTProto] get_pfp_at({target}, {index}) err: {e}")
+            return None
+
+    async def get_pfp_batch(self, target: int | str, start: int = 0, count: int = 8) -> list[tuple[bytes, str, int]]:
+        """Download up to `count` PFPs in parallel for native slideshow / album view."""
+        meta_list = await self._get_pfp_meta_list(target, min_count=start + count)
+        if not meta_list:
+            return []
+        total = len(meta_list)
+        take = min(count, total)
+        indices = [(start + i) % total for i in range(take)]
+        fetched = await asyncio.gather(*(self.get_pfp_at(target, idx) for idx in indices), return_exceptions=True)
+        out: list[tuple[bytes, str, int]] = []
+        for item in fetched:
+            if isinstance(item, tuple) and len(item) == 4:
+                out.append((item[0], item[1], item[2]))
+        return out
+
+    async def download_pfps(self, target: int | str, limit: int = 5) -> list[tuple[bytes, str]]:
+        batch = await self.get_pfp_batch(target, start=0, count=limit)
+        return [(blob, fname) for blob, fname, _ in batch]

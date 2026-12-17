@@ -447,25 +447,52 @@
 
     function renderDossier(d, hist) {
       window._lastIntel = d;
+      window._pfpIdx = 0;
       const eid = d.entity_id;
       const risk = d.risk || { score: 60, label: "Clean", emoji: "✅", signals: [] };
       const pfpTarget = encodeURIComponent(d.username || eid || "");
-      const pfpUrl = d.pfp_count > 0 && pfpTarget ? `/api/intel/pfp/${pfpTarget}?init_data=${encodeURIComponent(getInitData())}` : "";
+      const pfpTotal = Number(d.pfp_count || 0);
+      const pfpUrl = pfpTotal > 0 && pfpTarget ? `/api/intel/pfp/${pfpTarget}?idx=0&init_data=${encodeURIComponent(getInitData())}` : "";
       const riskCls = risk.score >= 70 ? "green" : (risk.score >= 45 ? "amber" : "red");
       const un = d.all_usernames?.length ? d.all_usernames.map(u => "@" + esc(u)).join(", ") : "None";
       const speedBadge = d.latency_ms !== undefined ? `<span class="badge">⚡ ${esc(d.latency_ms)}ms</span>` : "";
 
-      let histHtml = "";
-      if (hist.length) {
-        histHtml = `<div class="card"><div class="card-h">🕰️ Tracked Change History (${hist.length})</div><table class="kv-table">` +
-          hist.slice(0, 10).map(h => `<tr><th>${esc(h.field_name)}</th><td>${esc(h.old_value || "∅")} ➔ <b>${esc(h.new_value || "∅")}</b></td></tr>`).join("") +
-          `</table></div>`;
-      }
+      const nameCh = hist.filter(h => h.field_name === "Name" || h.field_name === "full_name");
+      const userCh = hist.filter(h => h.field_name === "Username" || h.field_name === "username");
+      const otherCh = hist.filter(h => !nameCh.includes(h) && !userCh.includes(h));
+      const fsStr = d.first_seen_ts ? new Date(d.first_seen_ts * 1000).toLocaleString() : "Now";
+
+      const pfpFlipHtml = (pfpTotal > 1 && pfpTarget)
+        ? `<div class="chip-row" style="margin-top:6px;">
+             <button class="btn ghost sm" onclick="flipWebPfp(-1)">◀️ Prev</button>
+             <span class="badge mono" id="webPfpCounter">1 / ${pfpTotal}</span>
+             <button class="btn ghost sm" onclick="flipWebPfp(1)">Next ▶️</button>
+           </div>`
+        : "";
+
+      const renderHistRows = (rows, emptyLbl) => rows.length
+        ? rows.slice(0, 10).map(h => `<tr><th class="mono" style="font-size:11px;">${new Date((h.detected_at||0)*1000).toLocaleString()}</th><td>${esc(h.old_value || "∅")} ➔ <b>${esc(h.new_value || "∅")}</b></td></tr>`).join("")
+        : `<tr><td colspan="2" style="color:var(--muted);">${esc(emptyLbl)} (Baseline active)</td></tr>`;
+
+      const histHtml = `
+        <div class="card">
+          <div class="card-h"><span>🕰️ SangMata+ Change History (${hist.length})</span><button class="btn ghost sm" onclick="toggleWebWatch()">👁️ Watch Live</button></div>
+          <p style="font-size:11.5px; color:var(--muted); margin-bottom:8px;">First Seen: <b class="mono">${esc(fsStr)}</b> · Checks: <b>${esc(d.lookup_count || 1)}</b></p>
+          <table class="kv-table" style="margin-bottom:8px;">
+            <tr><th colspan="2" style="color:var(--accent);">🪪 Name History (${nameCh.length})</th></tr>
+            ${renderHistRows(nameCh, d.full_name || d.title || "Baseline")}
+          </table>
+          <table class="kv-table">
+            <tr><th colspan="2" style="color:var(--accent);">🔗 Username History (${userCh.length})</th></tr>
+            ${renderHistRows(userCh, d.username ? "@" + d.username : "No username")}
+          </table>
+          ${otherCh.length ? `<table class="kv-table" style="margin-top:8px;"><tr><th colspan="2" style="color:var(--accent);">📝 Bio / PFP / Status (${otherCh.length})</th></tr>${otherCh.slice(0,8).map(h=>`<tr><th>${esc(h.field_name)}</th><td>${esc(h.old_value||"∅")} ➔ <b>${esc(h.new_value||"∅")}</b></td></tr>`).join("")}</table>` : ""}
+        </div>`;
 
       document.getElementById("lookupResult").innerHTML = `
         <div class="card">
           <div class="profile-head">
-            <div class="pfp-large">${pfpUrl ? `<img src="${pfpUrl}" onerror="this.remove()" />` : "🌌"}</div>
+            <div class="pfp-large" id="webPfpBox">${pfpUrl ? `<img id="webPfpImg" src="${pfpUrl}" onerror="this.remove()" />` : "🌌"}</div>
             <div style="min-width:0; flex:1;">
               <div style="font-weight:800; font-size:16px;">${esc(d.full_name || d.title)}</div>
               <div class="hero-sub mono">${un}${eid ? " · " + esc(eid) : ""}</div>
@@ -478,6 +505,7 @@
                 <button class="btn ghost sm" onclick="exportLast('vcf')">vCard</button>
                 <button class="btn ghost sm" onclick="runLookup(true)">🔄</button>
               </div>
+              ${pfpFlipHtml}
               <div class="trust-bar-wrap"><div class="trust-bar-fill" style="width:${Math.max(4, Math.min(100, Number(risk.score || 0)))}%; background:${riskCls === "green" ? "var(--green)" : (riskCls === "amber" ? "var(--amber)" : "var(--red)")};"></div></div>
             </div>
           </div>
@@ -500,6 +528,39 @@
         </div>
         ${histHtml}
       `;
+    }
+
+    function flipWebPfp(delta) {
+      const d = window._lastIntel;
+      if (!d) return;
+      const total = Number(d.pfp_count || 0);
+      if (total <= 1) return;
+      window._pfpIdx = ((window._pfpIdx || 0) + delta + total) % total;
+      const target = encodeURIComponent(d.username || d.entity_id || "");
+      const url = `/api/intel/pfp/${target}?idx=${window._pfpIdx}&init_data=${encodeURIComponent(getInitData())}`;
+      const box = document.getElementById("webPfpBox");
+      if (box) box.innerHTML = `<img src="${url}" onerror="this.src='/assets/avatar.webp'" />`;
+      const cnt = document.getElementById("webPfpCounter");
+      if (cnt) cnt.textContent = `${window._pfpIdx + 1} / ${total}`;
+    }
+
+    async function toggleWebWatch() {
+      const d = window._lastIntel;
+      if (!d) return;
+      try {
+        const res = await api("/api/intel/watch", {
+          method: "POST",
+          body: JSON.stringify({
+            entity_key: d.entity_key || `${d.entity_type}:${d.entity_id}`,
+            entity_id: d.entity_id,
+            username: d.username || "",
+            entity_type: d.entity_type || "user",
+            full_name: d.full_name || d.title || "",
+            watch: true
+          })
+        });
+        if (res.ok) toast("👁️ SangMata+ Live Watch Activated!");
+      } catch (e) { toast(e.message); }
     }
 
     function exportLast(fmt) {

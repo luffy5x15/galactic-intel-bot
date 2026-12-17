@@ -80,6 +80,17 @@ SCHEMA_SQL_PG = [
         detail TEXT,
         created_at DOUBLE PRECISION NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS watched_peers (
+        target_key TEXT PRIMARY KEY,
+        entity_id BIGINT,
+        username TEXT,
+        entity_type TEXT,
+        full_name TEXT,
+        watcher_id BIGINT NOT NULL,
+        notify BOOLEAN DEFAULT TRUE,
+        added_at DOUBLE PRECISION NOT NULL,
+        last_checked_at DOUBLE PRECISION NOT NULL
+    )""",
 ]
 
 SCHEMA_SQL_SQLITE = [
@@ -153,6 +164,17 @@ SCHEMA_SQL_SQLITE = [
         detail TEXT,
         created_at REAL NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS watched_peers (
+        target_key TEXT PRIMARY KEY,
+        entity_id INTEGER,
+        username TEXT,
+        entity_type TEXT,
+        full_name TEXT,
+        watcher_id INTEGER NOT NULL,
+        notify INTEGER DEFAULT 1,
+        added_at REAL NOT NULL,
+        last_checked_at REAL NOT NULL
+    )""",
 ]
 
 DEFAULT_SETTINGS = {
@@ -179,6 +201,7 @@ class Database:
         self._hidden_cache: tuple[float, set[str]] | None = None
         self._ban_cache: dict[int, tuple[float, tuple[bool, str]]] = {}
         self._touch_cache: dict[int, float] = {}
+        self._passive_mem: dict[int, tuple[str, str, float]] = {}
 
     async def init(self) -> None:
         if self.is_pg:
@@ -383,7 +406,7 @@ class Database:
         return await self._fetchall("SELECT target_key, label, added_at FROM hidden_contacts ORDER BY added_at DESC")
 
     async def save_snapshot_and_track_history(self, intel: dict[str, Any], track_history: bool = True) -> dict[str, Any]:
-        """Store entity snapshot and record any Name/Username/Bio/PFP/Phone changes."""
+        """Store entity snapshot and record SangMata+ diffs across Name, @Username, Bio, PFP, Phone & Status."""
         now = time.time()
         eid = intel.get("entity_id")
         etype = intel.get("entity_type") or "unknown"
@@ -396,6 +419,7 @@ class Database:
         prev = await self._fetchone("SELECT * FROM entity_snapshots WHERE entity_key = ?", ekey)
         changes: list[dict[str, Any]] = []
         lookup_count = 1
+        first_seen_ts = now
 
         if prev:
             lookup_count = int(prev.get("lookup_count") or 1) + 1
@@ -403,14 +427,24 @@ class Database:
                 prev_data = json.loads(prev["snapshot_json"])
             except Exception:
                 prev_data = {}
+            first_seen_ts = float(prev_data.get("first_seen_ts") or prev.get("updated_at") or now)
 
             if track_history:
+                prev_extras = ", ".join(f"@{u}" for u in (prev_data.get("all_usernames") or [])[1:])
+                cur_extras = ", ".join(f"@{u}" for u in (intel.get("all_usernames") or [])[1:])
+                prev_pch = (prev_data.get("personal_channel") or {}).get("title") or ""
+                cur_pch = (intel.get("personal_channel") or {}).get("title") or ""
+                prev_badges = ", ".join(prev_data.get("badges") or [])
+                cur_badges = ", ".join(intel.get("badges") or [])
                 watched_fields = [
-                    ("full_name", prev_data.get("full_name") or prev_data.get("title") or "", title),
-                    ("username", (prev_data.get("username") or "").lstrip("@"), username),
-                    ("bio", (prev_data.get("bio") or "").strip(), (intel.get("bio") or "").strip()),
-                    ("pfp_count", str(prev_data.get("pfp_count") or 0), str(intel.get("pfp_count") or 0)),
-                    ("phone_number", prev_data.get("phone_number") or "", phone),
+                    ("Name", prev_data.get("full_name") or prev_data.get("title") or "", title),
+                    ("Username", (prev_data.get("username") or "").lstrip("@"), username),
+                    ("Extra Usernames", prev_extras, cur_extras),
+                    ("Bio", (prev_data.get("bio") or "").strip(), (intel.get("bio") or "").strip()),
+                    ("Profile Media", str(prev_data.get("pfp_count") or 0), str(intel.get("pfp_count") or 0)),
+                    ("Phone", prev_data.get("phone_number") or "", phone),
+                    ("Personal Channel", prev_pch, cur_pch),
+                    ("Status Badges", prev_badges, cur_badges),
                 ]
                 for fname, old_v, new_v in watched_fields:
                     if new_v != old_v and (old_v or new_v):
@@ -420,7 +454,10 @@ class Database:
                             ekey, eid, fname, old_v, new_v, now,
                         )
 
+        intel["first_seen_ts"] = first_seen_ts
         intel["lookup_count"] = lookup_count
+        if eid:
+            self._passive_mem[int(eid)] = (title, username, now)
         snap_json = json.dumps(intel, ensure_ascii=False)
         if self.is_pg:
             await self._exec(
@@ -438,8 +475,138 @@ class Database:
                 ekey, eid, etype, title, username, phone, dc_id, lookup_count, snap_json, now,
             )
 
-        history = await self.get_history(entity_id=eid, entity_key=ekey, limit=15)
-        return {"entity_key": ekey, "lookup_count": lookup_count, "new_changes": changes, "history": history}
+        history = await self.get_history(entity_id=eid, entity_key=ekey, limit=40)
+        return {
+            "entity_key": ekey,
+            "lookup_count": lookup_count,
+            "first_seen_ts": first_seen_ts,
+            "new_changes": changes,
+            "history": history,
+        }
+
+    async def record_passive_observation(
+        self,
+        entity_id: int,
+        entity_type: str,
+        full_name: str,
+        username: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """SangMata-style zero-cost passive tracker from group messages, replies & forwards."""
+        if not entity_id:
+            return []
+        uname = (username or "").lstrip("@")
+        name_clean = (full_name or "").strip() or f"User {entity_id}"
+        now = time.time()
+        mem = self._passive_mem.get(entity_id)
+        if mem and mem[0] == name_clean and mem[1] == uname and (now - mem[2]) < 300.0:
+            return []
+
+        ekey = f"{entity_type}:{entity_id}"
+        prev = await self._fetchone("SELECT * FROM entity_snapshots WHERE entity_key = ? OR entity_id = ? LIMIT 1", ekey, entity_id)
+        changes: list[dict[str, Any]] = []
+
+        if not prev:
+            base_snap = {
+                "source": "Passive Group/Chat Observer",
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "peer_id": abs(int(str(entity_id).replace("-100", ""))),
+                "title": name_clean,
+                "full_name": name_clean,
+                "username": uname or None,
+                "all_usernames": [uname] if uname else [],
+                "first_seen_ts": now,
+                "lookup_count": 1,
+                "badges": ["Passive Sighting"],
+            }
+            snap_json = json.dumps(base_snap, ensure_ascii=False)
+            if self.is_pg:
+                await self._exec(
+                    """INSERT INTO entity_snapshots (entity_key, entity_id, entity_type, title, username, phone_number, dc_id, lookup_count, snapshot_json, updated_at)
+                       VALUES (?, ?, ?, ?, ?, '', NULL, 1, ?, ?)
+                       ON CONFLICT (entity_key) DO NOTHING""",
+                    ekey, entity_id, entity_type, name_clean, uname, snap_json, now,
+                )
+            else:
+                await self._exec(
+                    "INSERT OR IGNORE INTO entity_snapshots (entity_key, entity_id, entity_type, title, username, phone_number, dc_id, lookup_count, snapshot_json, updated_at) VALUES (?, ?, ?, ?, ?, '', NULL, 1, ?, ?)",
+                    ekey, entity_id, entity_type, name_clean, uname, snap_json, now,
+                )
+            self._passive_mem[entity_id] = (name_clean, uname, now)
+            return []
+
+        try:
+            prev_data = json.loads(prev["snapshot_json"])
+        except Exception:
+            prev_data = {}
+
+        old_name = prev_data.get("full_name") or prev_data.get("title") or prev.get("title") or ""
+        old_un = (prev_data.get("username") or prev.get("username") or "").lstrip("@")
+        diffs = [("Name", old_name, name_clean), ("Username", old_un, uname)]
+        for fname, ov, nv in diffs:
+            if nv != ov and (ov or nv):
+                changes.append({"field": fname, "old": ov, "new": nv, "at": now})
+                await self._exec(
+                    "INSERT INTO entity_history (entity_key, entity_id, field_name, old_value, new_value, detected_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    prev["entity_key"], entity_id, fname, ov, nv, now,
+                )
+
+        if changes:
+            prev_data["full_name"] = name_clean
+            prev_data["title"] = name_clean
+            prev_data["username"] = uname or None
+            if uname and uname not in (prev_data.get("all_usernames") or []):
+                prev_data["all_usernames"] = [uname] + [u for u in (prev_data.get("all_usernames") or []) if u != uname]
+            prev_data.setdefault("first_seen_ts", prev.get("updated_at") or now)
+            await self._exec(
+                "UPDATE entity_snapshots SET title = ?, username = ?, snapshot_json = ?, updated_at = ? WHERE entity_key = ?",
+                name_clean, uname, json.dumps(prev_data, ensure_ascii=False), now, prev["entity_key"],
+            )
+
+        if len(self._passive_mem) > 2000:
+            self._passive_mem.clear()
+        self._passive_mem[entity_id] = (name_clean, uname, now)
+        return changes
+
+    async def watch_peer(self, target_key: str, entity_id: int | None, username: str | None, entity_type: str, full_name: str, watcher_id: int, notify: bool = True) -> None:
+        now = time.time()
+        nval = notify if self.is_pg else (1 if notify else 0)
+        un = (username or "").lstrip("@")
+        if self.is_pg:
+            await self._exec(
+                """INSERT INTO watched_peers (target_key, entity_id, username, entity_type, full_name, watcher_id, notify, added_at, last_checked_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (target_key) DO UPDATE SET username=EXCLUDED.username, full_name=EXCLUDED.full_name, watcher_id=EXCLUDED.watcher_id, notify=EXCLUDED.notify""",
+                target_key, entity_id, un, entity_type, full_name, watcher_id, nval, now, now,
+            )
+        else:
+            await self._exec(
+                "INSERT OR REPLACE INTO watched_peers (target_key, entity_id, username, entity_type, full_name, watcher_id, notify, added_at, last_checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                target_key, entity_id, un, entity_type, full_name, watcher_id, nval, now, now,
+            )
+
+    async def unwatch_peer(self, entity_id: int | None = None, target_key: str = "") -> None:
+        if entity_id:
+            await self._exec("DELETE FROM watched_peers WHERE entity_id = ?", entity_id)
+        if target_key:
+            await self._exec("DELETE FROM watched_peers WHERE target_key = ?", target_key)
+
+    async def is_watched(self, entity_id: int | None = None, target_key: str = "") -> bool:
+        if entity_id:
+            row = await self._fetchone("SELECT target_key FROM watched_peers WHERE entity_id = ?", entity_id)
+            if row:
+                return True
+        if target_key:
+            row = await self._fetchone("SELECT target_key FROM watched_peers WHERE target_key = ?", target_key)
+            if row:
+                return True
+        return False
+
+    async def list_watched_peers(self, limit: int = 30) -> list[dict[str, Any]]:
+        return await self._fetchall("SELECT * FROM watched_peers ORDER BY last_checked_at ASC LIMIT ?", limit)
+
+    async def update_watched_check(self, target_key: str) -> None:
+        await self._exec("UPDATE watched_peers SET last_checked_at = ? WHERE target_key = ?", time.time(), target_key)
 
     async def get_snapshot(self, entity_key: str = "", entity_id: int | None = None, username: str = "") -> dict[str, Any] | None:
         row = None

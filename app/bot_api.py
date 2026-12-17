@@ -25,6 +25,40 @@ class BotApiClient:
         except Exception:
             return {"ok": False, "error_code": resp.status_code, "description": resp.text[:300]}
 
+    async def _post_rich(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        media_items: list[tuple[str, bytes, str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Post sendRichMessage or editMessageText with optional attached Rich Media."""
+        clean = {k: v for k, v in payload.items() if v is not None}
+        if not media_items:
+            return await self.call(method, clean)
+        if not self.token:
+            return {"ok": False, "description": "BOT_TOKEN not configured"}
+
+        rich_obj = dict(clean.get("rich_message") or {})
+        rich_media = []
+        files: dict[str, tuple[str, bytes, str]] = {}
+        for attach_id, blob, fname, media_kind in media_items:
+            mtype = "video" if media_kind == "video" else "photo"
+            mime = "video/mp4" if mtype == "video" else "image/jpeg"
+            rich_media.append({"id": attach_id, "media": {"type": mtype, "media": f"attach://{attach_id}"}})
+            files[attach_id] = (fname, blob, mime)
+        rich_obj["media"] = rich_media
+        clean["rich_message"] = rich_obj
+
+        form_data = {
+            k: (json.dumps(v) if isinstance(v, (dict, list)) else str(v))
+            for k, v in clean.items()
+        }
+        resp = await self._client.post(f"{self.base_url}/{method}", data=form_data, files=files)
+        try:
+            return resp.json()
+        except Exception:
+            return {"ok": False, "error_code": resp.status_code, "description": resp.text[:300]}
+
     async def send_rich_message(
         self,
         chat_id: int | str | None,
@@ -34,6 +68,8 @@ class BotApiClient:
         reply_to_message_id: int | None = None,
         message_thread_id: int | None = None,
         ephemeral_params: dict[str, Any] | None = None,
+        media_items: list[tuple[str, bytes, str, str]] | None = None,
+        html_no_media: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "rich_message": {"html": html_body},
@@ -46,7 +82,7 @@ class BotApiClient:
         if reply_to_message_id and not ephemeral_params:
             payload["reply_parameters"] = {"message_id": reply_to_message_id, "allow_sending_without_reply": True}
 
-        res = await self.call("sendRichMessage", payload)
+        res = await self._post_rich("sendRichMessage", payload, media_items=media_items)
         if res.get("ok"):
             return res
 
@@ -55,7 +91,14 @@ class BotApiClient:
             payload.pop("ephemeral_message_parameters", None)
             if reply_to_message_id:
                 payload["reply_parameters"] = {"message_id": reply_to_message_id, "allow_sending_without_reply": True}
-            res = await self.call("sendRichMessage", payload)
+            res = await self._post_rich("sendRichMessage", payload, media_items=media_items)
+            if res.get("ok"):
+                return res
+
+        # Retry without embedded media if Telegram rejected the media payload
+        if media_items and html_no_media:
+            payload["rich_message"] = {"html": html_no_media}
+            res = await self._post_rich("sendRichMessage", payload, media_items=None)
             if res.get("ok"):
                 return res
 
@@ -78,6 +121,23 @@ class BotApiClient:
                 },
             )
         return res
+
+    async def edit_rich_message(
+        self,
+        chat_id: int | str,
+        message_id: int,
+        html_body: str,
+        reply_markup: dict[str, Any] | None = None,
+        media_items: list[tuple[str, bytes, str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Update a Rich HTML message (and its embedded media carousel) in place."""
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "rich_message": {"html": html_body},
+            "reply_markup": reply_markup,
+        }
+        return await self._post_rich("editMessageText", payload, media_items=media_items)
 
     async def send_message(
         self,

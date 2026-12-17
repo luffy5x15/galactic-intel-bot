@@ -17,6 +17,7 @@ from app.db import Database
 from app.handlers import BotRouter
 from app.intel import IntelligenceService
 from app.mtproto import MtprotoBridge
+from app.renderers import _esc
 
 WEB_DIR = Path(__file__).parent / "web"
 ASSETS_DIR = (WEB_DIR / "assets").resolve()
@@ -56,14 +57,60 @@ async def lifespan(app: FastAPI):
     router = BotRouter(settings, bot_api, mtproto, intel_service, db, bot_username=bot_username)
     # Warm MTProto dialogs + contacts in background so numeric IDs resolve instantly without slowing boot
     warm_task = asyncio.create_task(mtproto.warmup(limit=200)) if mtproto.enabled else None
+    watch_task = asyncio.create_task(_sangmata_watch_loop()) if mtproto.enabled else None
     try:
         yield
     finally:
-        if warm_task and not warm_task.done():
-            warm_task.cancel()
+        for t in (warm_task, watch_task):
+            if t and not t.done():
+                t.cancel()
         await mtproto.close()
         await bot_api.close()
         await db.close()
+
+
+async def _sangmata_watch_loop() -> None:
+    """Periodic SangMata+ change monitor for watched users, bots & channels."""
+    try:
+        await asyncio.sleep(90)
+        while True:
+            try:
+                peers = await db.list_watched_peers(limit=20)
+                now = asyncio.get_running_loop().time()
+                _ = now
+                import time as _t
+                for wp in peers:
+                    if _t.time() - float(wp.get("last_checked_at") or 0) < 850:
+                        continue
+                    target = wp.get("username") or wp.get("entity_id")
+                    if not target:
+                        continue
+                    res = await intel_service.lookup(target, force_refresh=True)
+                    await db.update_watched_check(wp["target_key"])
+                    if res.get("ok") and res.get("new_changes") and wp.get("notify"):
+                        d = res["intel"]
+                        chg_rows = "".join(
+                            f"<tr><td><b>{_esc(c['field'])}</b></td><td>{_esc(c['old'] or '∅')} ➔ <b>{_esc(c['new'] or '∅')}</b></td></tr>"
+                            for c in res["new_changes"]
+                        )
+                        rich = (
+                            f"<h3>🔔 SangMata+ Live Alert · {_esc(d.get('full_name'))}</h3>"
+                            f"<p>🆔 <code>{_esc(d.get('entity_id'))}</code></p>"
+                            f"<table bordered striped compact><tr><th>Field</th><th>Change Detected</th></tr>{chg_rows}</table>"
+                        )
+                        fb = f"🔔 <b>Live Change Alert: {_esc(d.get('full_name'))}</b> (<code>{d.get('entity_id')}</code>)\n" + "\n".join(
+                            f"• <b>{_esc(c['field'])}</b>: {_esc(c['old'] or '∅')} ➔ <b>{_esc(c['new'] or '∅')}</b>"
+                            for c in res["new_changes"]
+                        )
+                        await bot_api.send_rich_message(wp["watcher_id"], rich, fb)
+                    await asyncio.sleep(2.5)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"[Watcher] cycle error: {e}")
+            await asyncio.sleep(900)
+    except asyncio.CancelledError:
+        return
 
 
 app = FastAPI(
@@ -195,33 +242,52 @@ async def intel_compare(req: CompareReq, user: dict[str, Any] = Depends(require_
 
 
 @app.get("/api/intel/pfp/{target}")
-async def intel_pfp_proxy(target: str, init_data: str = Query("")):
+async def intel_pfp_proxy(target: str, idx: int = Query(0, ge=0, le=200), init_data: str = Query("")):
     verified = verify_init_data(init_data, settings.bot_token)
     if not verified:
         raise HTTPException(status_code=401, detail="Auth required")
     arg: str | int = int(target) if target.lstrip("-").isdigit() else target.lstrip("@")
-    photos = await mtproto.download_pfps(arg, limit=1)
-    if photos:
-        blob, fname = photos[0]
+    got = await mtproto.get_pfp_at(arg, idx)
+    if got:
+        blob, fname, _, _ = got
         media_type = "video/mp4" if fname.endswith(".mp4") else "image/jpeg"
-        return Response(content=blob, media_type=media_type, headers={"Cache-Control": "public, max-age=300"})
+        return Response(content=blob, media_type=media_type, headers={"Cache-Control": "public, max-age=300", "X-Media-Type": media_type})
     if isinstance(arg, int) and arg > 0:
-        ph = await bot_api.call("getUserProfilePhotos", {"user_id": arg, "limit": 1})
+        ph = await bot_api.call("getUserProfilePhotos", {"user_id": arg, "offset": idx, "limit": 1})
         if ph.get("ok") and ph["result"].get("photos"):
             fid = ph["result"]["photos"][0][-1]["file_id"]
             dl = await bot_api.download_file_by_id(fid)
             if dl:
-                return Response(content=dl[0], media_type=dl[1], headers={"Cache-Control": "public, max-age=300"})
+                return Response(content=dl[0], media_type=dl[1], headers={"Cache-Control": "public, max-age=300", "X-Media-Type": dl[1]})
     snap = await db.get_snapshot(
         entity_id=arg if isinstance(arg, int) else None,
         username=arg if isinstance(arg, str) else "",
     )
     shared_fid = (snap or {}).get("shared_photo_file_id")
-    if shared_fid:
+    if shared_fid and idx == 0:
         dl = await bot_api.download_file_by_id(shared_fid)
         if dl:
-            return Response(content=dl[0], media_type=dl[1], headers={"Cache-Control": "public, max-age=300"})
+            return Response(content=dl[0], media_type=dl[1], headers={"Cache-Control": "public, max-age=300", "X-Media-Type": dl[1]})
     raise HTTPException(status_code=404, detail="No profile photo")
+
+
+class WatchReq(BaseModel):
+    entity_key: str = Field(..., min_length=1, max_length=128)
+    entity_id: int | None = None
+    username: str = ""
+    entity_type: str = "user"
+    full_name: str = ""
+    watch: bool = True
+
+
+@app.post("/api/intel/watch")
+async def intel_watch_toggle(req: WatchReq, user: dict[str, Any] = Depends(require_tg_user)):
+    uid = int(user["id"])
+    if req.watch:
+        await db.watch_peer(req.entity_key, req.entity_id, req.username, req.entity_type, req.full_name or req.entity_key, watcher_id=uid, notify=True)
+    else:
+        await db.unwatch_peer(entity_id=req.entity_id, target_key=req.entity_key)
+    return {"ok": True, "watched": req.watch}
 
 
 # ---------------- OWNER / ADMIN CONTROL STUDIO API ----------------

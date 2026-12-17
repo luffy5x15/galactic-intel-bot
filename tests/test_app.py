@@ -109,16 +109,29 @@ def run_tests():
         # 8. Simulated Shared User / Shared Chat / Forward Origin / /ping via /webhook (same portal event loop!)
         captured_calls = []
         orig_call = app_main.bot_api.call
+        orig_dl = app_main.bot_api.download_file_by_id
+        orig_post_rich = app_main.bot_api._post_rich
 
         async def mock_bot_call(method, payload=None):
             captured_calls.append((method, payload or {}))
             if method == "getChat":
                 return {"ok": False, "description": "Bad Request: chat not found"}
-            if method in ("sendRichMessage", "sendMessage"):
+            if method == "getUserProfilePhotos":
+                return {"ok": True, "result": {"total_count": 2, "photos": [[{"file_id": fake_fid}]]}}
+            if method in ("sendRichMessage", "sendMessage", "editMessageText"):
                 return {"ok": True, "result": {"message_id": 100}}
             return {"ok": True, "result": True}
 
+        async def mock_dl(fid):
+            return b"\xff\xd8\xff\xe0MOCKJPEG", "image/jpeg"
+
+        async def mock_post_rich(method, payload, media_items=None):
+            captured_calls.append((method, {**payload, "_media_count": len(media_items or [])}))
+            return {"ok": True, "result": {"message_id": 100}}
+
         app_main.bot_api.call = mock_bot_call
+        app_main.bot_api.download_file_by_id = mock_dl
+        app_main.bot_api._post_rich = mock_post_rich
         wh_hdr = {"X-Telegram-Bot-Api-Secret-Token": "test-secret-123"}
         try:
             def post_upd(upd):
@@ -140,9 +153,25 @@ def run_tests():
             })
             rich_msgs = [p for m, p in captured_calls if m == "sendRichMessage"]
             assert rich_msgs, "Expected sendRichMessage for shared user"
-            html_out = rich_msgs[-1]["rich_message"]["html"]
+            last_rich = rich_msgs[-1]
+            html_out = last_rich["rich_message"]["html"]
             assert "1293913826" in html_out and "Ace" in html_out and "DC 5" in html_out
+            assert 'tg://photo?id=pfp0' in html_out and last_rich["_media_count"] == 1
             assert "Entity Lookup Failed" not in html_out
+
+            # Interactive PFP flip callback (◀️ Prev / Next ▶️ -> editMessageText)
+            post_upd({
+                "update_id": 2001,
+                "callback_query": {
+                    "id": "cb_flip_1",
+                    "from": {"id": 5137934602, "first_name": "Luffy"},
+                    "message": {"message_id": 100, "chat": {"id": 5137934602, "type": "private"}},
+                    "data": "pfps:1293913826:1",
+                },
+            })
+            edit_msgs = [p for m, p in captured_calls if m == "editMessageText"]
+            assert edit_msgs, "Expected editMessageText on PFP flip"
+            assert "2 / 2" in edit_msgs[-1]["rich_message"]["html"] and edit_msgs[-1]["_media_count"] == 1
 
             # Shared channel
             post_upd({
@@ -161,7 +190,7 @@ def run_tests():
             })
             assert "-1001999999999" in [p for m, p in captured_calls if m == "sendRichMessage"][-1]["rich_message"]["html"]
 
-            # Forward origin (unseen user) + /ping
+            # Forward origin (unseen user) + SangMata passive observation name/username change!
             post_upd({
                 "update_id": 202,
                 "message": {
@@ -171,12 +200,38 @@ def run_tests():
                     "forward_origin": {
                         "type": "user",
                         "date": int(time.time()),
-                        "sender_user": {"id": 999888777, "first_name": "Shanks", "is_bot": False, "is_premium": True},
+                        "sender_user": {"id": 999888777, "first_name": "Shanks", "username": "redhair_old", "is_bot": False, "is_premium": True},
                     },
                 },
             })
             fwd_html = [p for m, p in captured_calls if m == "sendRichMessage"][-1]["rich_message"]["html"]
             assert "999888777" in fwd_html and "Shanks" in fwd_html and "Premium" in fwd_html
+
+            # Passive group sighting with changed name + username -> should log SangMata+ diff!
+            post_upd({
+                "update_id": 2021,
+                "message": {
+                    "message_id": 120,
+                    "chat": {"id": -100555666, "type": "supergroup", "title": "Grand Line"},
+                    "from": {"id": 999888777, "first_name": "Emperor Shanks", "username": "redhair_new", "is_bot": False},
+                    "text": "yo",
+                },
+            })
+            post_upd({
+                "update_id": 2022,
+                "message": {
+                    "message_id": 121,
+                    "chat": {"id": 5137934602, "type": "private"},
+                    "from": {"id": 5137934602, "first_name": "Luffy"},
+                    "text": "/history 999888777",
+                },
+            })
+            hist_html = [p for m, p in captured_calls if m == "sendRichMessage"][-1]["rich_message"]["html"]
+            assert "SangMata+ History" in hist_html and "Emperor Shanks" in hist_html and "redhair_new" in hist_html
+
+            # Watch toggle via Mini App API
+            wr = client.post("/api/intel/watch", json={"entity_key": "user:999888777", "entity_id": 999888777, "full_name": "Emperor Shanks", "watch": True}, headers=user_hdr)
+            assert wr.status_code == 200 and wr.json()["watched"] is True
 
             post_upd({
                 "update_id": 203,
@@ -191,6 +246,8 @@ def run_tests():
             assert "Galactic Telemetry" in ping_html
         finally:
             app_main.bot_api.call = orig_call
+            app_main.bot_api.download_file_by_id = orig_dl
+            app_main.bot_api._post_rich = orig_post_rich
 
     os.remove(tmp_db.name)
     print("[PASS] All FastAPI, Security, Webhook, Parser, Shared-Peer, and Mini App API tests passed!")

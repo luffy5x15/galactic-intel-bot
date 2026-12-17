@@ -10,6 +10,7 @@ from app.intel import IntelligenceService, build_entity_vcard, lookup_phone_meta
 from app.mtproto import DC_REGIONS, DC_REGION_SHORT, MtprotoBridge, decode_bot_file_id_dc
 from app.renderers import (
     _esc,
+    build_history_inline_markup,
     build_intel_inline_markup,
     build_peer_picker_keyboard,
     render_compare_rich_html,
@@ -52,6 +53,56 @@ class BotRouter:
         elif "inline_query" in upd:
             await self._on_inline(upd["inline_query"])
 
+    async def _resolve_single_pfp(
+        self,
+        data: dict[str, Any],
+        pfp_idx: int = 0,
+    ) -> tuple[list[tuple[str, bytes, str, str]] | None, str, int, int]:
+        """Resolve one profile photo/video (for inline display or ◀️/▶️ flipping)."""
+        eid = data.get("entity_id")
+        un = (data.get("username") or "").lstrip("@")
+        target_arg: str | int = un or eid
+        pfp_count = int(data.get("pfp_count") or 0)
+        if not target_arg or pfp_count <= 0:
+            return None, "", 0, pfp_count
+
+        blob: bytes | None = None
+        fname = "pfp.jpg"
+        actual_idx = pfp_idx
+        total = pfp_count
+
+        if self.mtproto.enabled:
+            try:
+                got = await asyncio.wait_for(self.mtproto.get_pfp_at(target_arg, pfp_idx), timeout=2.5)
+                if got:
+                    blob, fname, actual_idx, got_total = got
+                    total = max(pfp_count, got_total)
+            except Exception as e:
+                print(f"[PFP] inline mtproto fetch err: {e}")
+
+        if not blob and isinstance(eid, int) and eid > 0 and data.get("entity_type") in ("user", "bot"):
+            ph = await self.bot_api.call("getUserProfilePhotos", {"user_id": eid, "offset": max(0, pfp_idx), "limit": 1})
+            ph_res = ph.get("result")
+            if ph.get("ok") and isinstance(ph_res, dict) and ph_res.get("photos"):
+                total = max(total, int(ph_res.get("total_count") or 1))
+                fid = ph_res["photos"][0][-1]["file_id"]
+                dl = await self.bot_api.download_file_by_id(fid)
+                if dl:
+                    blob = dl[0]
+                    fname = "pfp.mp4" if dl[1] == "video/mp4" else "pfp.jpg"
+
+        if not blob and pfp_idx == 0 and data.get("shared_photo_file_id"):
+            dl = await self.bot_api.download_file_by_id(data["shared_photo_file_id"])
+            if dl:
+                blob = dl[0]
+                fname = "pfp.jpg"
+
+        if not blob:
+            return None, "", 0, total
+
+        kind = "video" if fname.endswith(".mp4") else "photo"
+        return [("pfp0", blob, fname, kind)], kind, actual_idx, total
+
     async def _send_intel_card(
         self,
         chat_id: int,
@@ -60,6 +111,7 @@ class BotRouter:
         thread_id: int | None = None,
         ephemeral_params: dict[str, Any] | None = None,
         is_group: bool = False,
+        pfp_idx: int = 0,
     ) -> None:
         if not res.get("ok"):
             err = _esc(res.get("error") or "Entity not found.")
@@ -79,12 +131,32 @@ class BotRouter:
             return
 
         data = res["intel"]
-        rich = render_intel_rich_html(data, res.get("history"), res.get("new_changes"), self.bot_username)
+        eid = data.get("entity_id")
+        media_items, mkind, actual_idx, total = await self._resolve_single_pfp(data, pfp_idx)
+        watched = await self.db.is_watched(entity_id=eid) if eid else False
+
+        rich = render_intel_rich_html(
+            data,
+            res.get("history"),
+            res.get("new_changes"),
+            self.bot_username,
+            media_kind=mkind,
+            pfp_idx=actual_idx,
+            pfp_total=total,
+        )
+        rich_no_media = (
+            render_intel_rich_html(data, res.get("history"), res.get("new_changes"), self.bot_username)
+            if mkind
+            else rich
+        )
         fallback = render_intel_fallback_html(data, self.bot_username)
         markup = build_intel_inline_markup(
             data,
             public_url="" if is_group else self.settings.public_url,
             include_actions=True,
+            pfp_idx=actual_idx,
+            pfp_total=total,
+            is_watched=watched,
         )
         await self.bot_api.send_rich_message(
             chat_id=chat_id,
@@ -94,7 +166,31 @@ class BotRouter:
             reply_to_message_id=reply_to_id,
             message_thread_id=thread_id,
             ephemeral_params=ephemeral_params,
+            media_items=media_items,
+            html_no_media=rich_no_media,
         )
+
+    async def _passive_track_msg_peers(self, msg: dict[str, Any]) -> None:
+        """Record passive Name/Username changes from message sender, replies & forwards (0ms when unchanged)."""
+        candidates = []
+        if msg.get("from") and not (msg["from"].get("is_bot") is None):
+            candidates.append(msg["from"])
+        elif msg.get("from"):
+            candidates.append(msg["from"])
+        rep = msg.get("reply_to_message") or {}
+        if rep.get("from"):
+            candidates.append(rep["from"])
+        for obj in (msg.get("forward_origin") or {}, rep.get("forward_origin") or {}):
+            if obj.get("sender_user"):
+                candidates.append(obj["sender_user"])
+
+        for u in candidates:
+            uid = u.get("id")
+            if not uid:
+                continue
+            fname = " ".join(p for p in [u.get("first_name", ""), u.get("last_name", "")] if p).strip()
+            etype = "bot" if u.get("is_bot") else "user"
+            await self.db.record_passive_observation(uid, etype, fname, u.get("username"))
 
     async def _on_message(self, msg: dict[str, Any]) -> None:
         chat = msg.get("chat") or {}
@@ -111,6 +207,7 @@ class BotRouter:
         await self.db.touch_user(uid, sender.get("first_name", ""), sender.get("username", ""), inc_lookup=False)
         if not is_private:
             await self.db.touch_group(chat_id, chat.get("title", ""), chat_type, chat.get("username", ""))
+        await self._passive_track_msg_peers(msg)
 
         banned, reason = await self.db.is_user_banned(uid)
         if banned and uid not in self.settings.admin_ids:
@@ -350,8 +447,66 @@ class BotRouter:
                 await self.bot_api.send_message(chat_id, f"⚠️ {_esc(res.get('error'))}", reply_to_message_id=msg_id)
                 return
             data = res["intel"]
-            rich, fb = render_history_rich_html(data.get("full_name", target), data.get("entity_id") or target, res.get("history") or [], self.bot_username)
-            await self.bot_api.send_rich_message(chat_id, rich, fb, reply_to_message_id=msg_id, message_thread_id=thread_id, ephemeral_params=ephemeral_group)
+            eid = data.get("entity_id") or target
+            etype = data.get("entity_type") or "user"
+            is_w = await self.db.is_watched(entity_id=data.get("entity_id"))
+            rich, fb = render_history_rich_html(
+                data.get("full_name", target),
+                eid,
+                res.get("history") or [],
+                self.bot_username,
+                first_seen_ts=data.get("first_seen_ts"),
+                lookup_count=int(data.get("lookup_count") or 1),
+                current_username=data.get("username"),
+                is_watched=is_w,
+            )
+            mk = build_history_inline_markup(
+                eid,
+                etype=etype,
+                is_watched=is_w,
+                public_url="" if not is_private else self.settings.public_url,
+                username=(data.get("username") or ""),
+            )
+            await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, reply_to_message_id=msg_id, message_thread_id=thread_id, ephemeral_params=ephemeral_group)
+            return
+
+        if cmd_lower in ("/track", "/watch"):
+            rep_t, hint = self._extract_reply_target_and_hint(msg)
+            target = rest or rep_t or str(uid)
+            res = await self.intel.lookup(target, actor_id=uid, fallback_hint=hint)
+            if not res.get("ok"):
+                await self.bot_api.send_message(chat_id, f"⚠️ {_esc(res.get('error'))}", reply_to_message_id=msg_id)
+                return
+            d = res["intel"]
+            ekey = d.get("entity_key") or f"{d.get('entity_type','user')}:{d.get('entity_id') or target}"
+            await self.db.watch_peer(ekey, d.get("entity_id"), d.get("username"), d.get("entity_type", "user"), d.get("full_name", target), watcher_id=uid, notify=True)
+            await self.bot_api.send_message(
+                chat_id,
+                f"👁️ <b>Live SangMata+ Watch Activated!</b>\nTarget: <b>{_esc(d.get('full_name'))}</b> (<code>{_esc(d.get('entity_id'))}</code>)\nYou'll get an automatic DM alert whenever their Name, @Username, Bio, or PFPs change.",
+                reply_to_message_id=msg_id,
+            )
+            return
+
+        if cmd_lower in ("/untrack", "/unwatch"):
+            rep_t, _ = self._extract_reply_target_and_hint(msg)
+            target = rest or rep_t or str(uid)
+            eid = int(target) if str(target).lstrip("-").isdigit() else None
+            await self.db.unwatch_peer(entity_id=eid, target_key=str(target))
+            await self.bot_api.send_message(chat_id, f"🔕 Stopped watching <code>{_esc(target)}</code>.", reply_to_message_id=msg_id)
+            return
+
+        if cmd_lower == "/watchlist":
+            rows = [w for w in await self.db.list_watched_peers(limit=30) if int(w.get("watcher_id") or 0) == uid or uid in self.settings.admin_ids]
+            if not rows:
+                await self.bot_api.send_message(chat_id, "👁️ Your watchlist is empty. Use <code>/track @username</code> or tap <b>👁️ Watch</b> on any profile!", reply_to_message_id=msg_id)
+                return
+            tr_rows = "".join(
+                f"<tr><td><b>{_esc(w.get('full_name'))}</b></td><td><code>{_esc(w.get('entity_id'))}</code></td><td>@{_esc(w.get('username') or '—')}</td></tr>"
+                for w in rows
+            )
+            rich = f"<h3>👁️ Live SangMata+ Watchlist ({len(rows)})</h3><table bordered striped compact><tr><th>Name</th><th>ID</th><th>Username</th></tr>{tr_rows}</table>"
+            fb = "👁️ <b>Watchlist:</b>\n" + "\n".join(f"• {_esc(w.get('full_name'))} (<code>{w.get('entity_id')}</code>)" for w in rows)
+            await self.bot_api.send_rich_message(chat_id, rich, fb, reply_to_message_id=msg_id)
             return
 
         if cmd_lower == "/risk":
@@ -681,28 +836,111 @@ class BotRouter:
         uid = (cb.get("from") or {}).get("id")
         is_group = chat.get("type", "private") != "private"
 
-        await self.bot_api.call("answerCallbackQuery", {"callback_query_id": cb_id, "text": "⏳ Fetching..."})
-        if not chat_id or not data:
-            return
-
-        bot_settings = await self.db.get_settings()
-        ephem_cb = {"callback_query_id": cb_id} if (is_group and bot_settings.get("EPHEMERAL_GROUP_REPLIES", "true") == "true") else None
-
         parts = data.split(":", 2)
         action = parts[0]
+
+        async def _ack(txt: str = ""):
+            await self.bot_api.call("answerCallbackQuery", {"callback_query_id": cb_id, **({"text": txt} if txt else {})})
+
         if action == "self_intel" and uid:
+            await _ack("⏳ Scanning...")
             await self.db.touch_user(uid, inc_lookup=True)
             res = await self.intel.lookup(uid, actor_id=uid)
             await self._send_intel_card(chat_id, res, reply_to_id=msg.get("message_id"), is_group=is_group)
-        elif action == "pfp" and len(parts) == 3:
+            return
+
+        if action == "pfps" and len(parts) == 3:
+            target_id, req_idx_s = parts[1], parts[2]
+            req_idx = int(req_idx_s) if req_idx_s.lstrip("-").isdigit() else 0
+            res = await self.intel.lookup(target_id, actor_id=uid)
+            if not res.get("ok"):
+                await _ack("Entity unavailable")
+                return
+            d = res["intel"]
+            media_items, mkind, actual_idx, total = await self._resolve_single_pfp(d, req_idx)
+            if not media_items:
+                await _ack("No media at this index")
+                return
+            await _ack(f"📸 {actual_idx + 1} / {total}")
+            is_w = await self.db.is_watched(entity_id=d.get("entity_id"))
+            rich = render_intel_rich_html(
+                d, res.get("history"), res.get("new_changes"), self.bot_username,
+                media_kind=mkind, pfp_idx=actual_idx, pfp_total=total,
+            )
+            mk = build_intel_inline_markup(
+                d, public_url="" if is_group else self.settings.public_url,
+                include_actions=True, pfp_idx=actual_idx, pfp_total=total, is_watched=is_w,
+            )
+            await self.bot_api.edit_rich_message(chat_id, msg.get("message_id"), rich, reply_markup=mk, media_items=media_items)
+            return
+
+        if action == "pfpg" and len(parts) == 3:
+            target_id, req_idx_s = parts[1], parts[2]
+            start_i = int(req_idx_s) if req_idx_s.lstrip("-").isdigit() else 0
+            res = await self.intel.lookup(target_id, actor_id=uid)
+            if not res.get("ok"):
+                await _ack("Entity unavailable")
+                return
+            d = res["intel"]
+            target_arg = (d.get("username") or "").lstrip("@") or d.get("entity_id")
+            batch = await self.mtproto.get_pfp_batch(target_arg, start=start_i, count=8) if self.mtproto.enabled else []
+            # Slideshow works cleanest with photos; send mixed/video via album if needed
+            photo_items = [(f"s{i}", b, fn, "photo") for i, (b, fn, _) in enumerate(batch) if not fn.endswith(".mp4")]
+            if not photo_items:
+                await _ack("Sending album...")
+                await self._deliver_pfps(chat_id, target_arg, msg.get("message_id"))
+                return
+            await _ack(f"🖼️ Loaded {len(photo_items)} PFPs!")
+            is_w = await self.db.is_watched(entity_id=d.get("entity_id"))
+            total = max(int(d.get("pfp_count") or 0), len(photo_items))
+            rich = render_intel_rich_html(
+                d, res.get("history"), res.get("new_changes"), self.bot_username,
+                media_kind="slideshow", slide_count=len(photo_items), pfp_total=total,
+            )
+            mk = build_intel_inline_markup(
+                d, public_url="" if is_group else self.settings.public_url,
+                include_actions=True, pfp_idx=start_i, pfp_total=total, is_watched=is_w,
+            )
+            await self.bot_api.edit_rich_message(chat_id, msg.get("message_id"), rich, reply_markup=mk, media_items=photo_items)
+            return
+
+        await _ack("⏳ Fetching...")
+        if action == "pfp" and len(parts) == 3:
             await self._deliver_pfps(chat_id, parts[2], msg.get("message_id"))
-        elif action == "hist" and len(parts) == 3:
-            eid = int(parts[2]) if parts[2].lstrip("-").isdigit() else None
-            hist = await self.db.get_history(entity_id=eid, limit=15)
+        elif action in ("hist", "histref") and len(parts) == 3:
+            eid_str = parts[2]
+            if action == "histref":
+                await self.intel.lookup(eid_str, actor_id=uid, force_refresh=True)
+            eid = int(eid_str) if eid_str.lstrip("-").isdigit() else None
+            hist = await self.db.get_history(entity_id=eid, limit=40)
             snap = await self.db.get_snapshot(entity_id=eid)
-            title = (snap or {}).get("full_name") or parts[2]
-            rich, fb = render_history_rich_html(title, parts[2], hist, self.bot_username)
-            await self.bot_api.send_rich_message(chat_id, rich, fb, ephemeral_params=ephem_cb)
+            title = (snap or {}).get("full_name") or eid_str
+            is_w = await self.db.is_watched(entity_id=eid)
+            rich, fb = render_history_rich_html(
+                title, eid_str, hist, self.bot_username,
+                first_seen_ts=(snap or {}).get("first_seen_ts"),
+                lookup_count=int((snap or {}).get("lookup_count") or 1),
+                current_username=(snap or {}).get("username"),
+                is_watched=is_w,
+            )
+            mk = build_history_inline_markup(
+                eid_str, etype=parts[1], is_watched=is_w,
+                public_url="" if is_group else self.settings.public_url,
+                username=(snap or {}).get("username") or "",
+            )
+            await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, ephemeral_params=ephem_cb)
+        elif action == "wtch" and len(parts) == 3 and uid:
+            etype, eid_str = parts[1], parts[2]
+            eid = int(eid_str) if eid_str.lstrip("-").isdigit() else None
+            ekey = f"{etype}:{eid_str}"
+            currently = await self.db.is_watched(entity_id=eid, target_key=ekey)
+            if currently:
+                await self.db.unwatch_peer(entity_id=eid, target_key=ekey)
+                await self.bot_api.send_message(chat_id, f"🔕 Stopped watching <code>{_esc(eid_str)}</code>.", ephemeral_params=ephem_cb)
+            else:
+                snap = await self.db.get_snapshot(entity_id=eid) or {}
+                await self.db.watch_peer(ekey, eid, snap.get("username"), etype, snap.get("full_name") or eid_str, watcher_id=uid, notify=True)
+                await self.bot_api.send_message(chat_id, f"👁️ <b>Live SangMata+ Watch ON</b> for <b>{_esc(snap.get('full_name') or eid_str)}</b>! Any Name, @Username, Bio or PFP change will alert you.", ephemeral_params=ephem_cb)
         elif action == "risk" and len(parts) == 3:
             res = await self.intel.lookup(parts[2], actor_id=uid)
             if res.get("ok"):
