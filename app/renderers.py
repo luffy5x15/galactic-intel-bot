@@ -1,0 +1,391 @@
+from datetime import datetime, timezone
+from html import escape
+from typing import Any
+
+
+def _esc(val: Any) -> str:
+    return escape(str(val if val is not None else ""))
+
+
+def _short_ts(ts: float | int | None) -> str:
+    if not ts:
+        return "—"
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%d %b %y %H:%M UTC")
+
+
+def build_peer_picker_keyboard(public_url: str = "") -> dict[str, Any]:
+    rows: list[list[dict[str, Any]]] = [
+        [
+            {
+                "text": "👤 Inspect User",
+                "style": "primary",
+                "request_users": {
+                    "request_id": 1,
+                    "user_is_bot": False,
+                    "max_quantity": 1,
+                    "request_name": True,
+                    "request_username": True,
+                    "request_photo": True,
+                },
+            },
+            {
+                "text": "🤖 Inspect Bot",
+                "style": "success",
+                "request_users": {
+                    "request_id": 2,
+                    "user_is_bot": True,
+                    "max_quantity": 1,
+                    "request_name": True,
+                    "request_username": True,
+                    "request_photo": True,
+                },
+            },
+        ],
+        [
+            {
+                "text": "👥 Group / Forum",
+                "style": "primary",
+                "request_chat": {
+                    "request_id": 3,
+                    "chat_is_channel": False,
+                    "request_title": True,
+                    "request_username": True,
+                    "request_photo": True,
+                },
+            },
+            {
+                "text": "📢 Channel",
+                "style": "success",
+                "request_chat": {
+                    "request_id": 4,
+                    "chat_is_channel": True,
+                    "request_title": True,
+                    "request_username": True,
+                    "request_photo": True,
+                },
+            },
+        ],
+        [
+            {"text": "📱 Share Contact", "request_contact": True},
+            {"text": "📍 Share Location", "request_location": True},
+            {"text": "🪪 My Intel", "style": "danger"},
+        ],
+    ]
+    if public_url:
+        rows.append([
+            {"text": "🌌 Open Galactic Studio (WebApp)", "style": "primary", "web_app": {"url": public_url}}
+        ])
+    return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
+
+
+def build_intel_inline_markup(intel: dict[str, Any], public_url: str = "", include_actions: bool = True) -> dict[str, Any]:
+    etype = intel.get("entity_type", "user")
+    eid = intel.get("entity_id")
+    username = (intel.get("username") or "").lstrip("@")
+    pfp_count = int(intel.get("pfp_count") or 0)
+    rows: list[list[dict[str, Any]]] = []
+
+    row1: list[dict[str, Any]] = []
+    if username:
+        label = "📢 Open Channel" if etype == "channel" else ("👥 Open Chat" if etype in ("group", "supergroup", "forum") else "👤 View Profile")
+        row1.append({"text": label, "url": f"https://t.me/{username}", "style": "primary"})
+    elif etype == "contact" and intel.get("phone_number"):
+        row1.append({"text": "📱 Open in Telegram", "url": f"https://t.me/{intel['phone_number']}", "style": "primary"})
+    elif eid and etype in ("user", "bot"):
+        row1.append({"text": "👤 Direct Link", "url": f"tg://user?id={eid}", "style": "primary"})
+
+    if eid is not None:
+        row1.append({"text": f"📋 Copy ID ({eid})", "copy_text": {"text": str(eid)}, "style": "success"})
+    elif intel.get("phone_number"):
+        row1.append({"text": "📋 Copy Phone", "copy_text": {"text": str(intel["phone_number"])}, "style": "success"})
+
+    if row1:
+        rows.append(row1)
+
+    if include_actions and eid is not None:
+        row2: list[dict[str, Any]] = []
+        prefix = "u" if etype in ("user", "bot") else "c"
+        if pfp_count > 0:
+            lbl = f"🖼️ Download {pfp_count} PFP{'s' if pfp_count > 1 else ''}"
+            row2.append({"text": lbl, "callback_data": f"pfp:{prefix}:{eid}"[:64], "style": "primary"})
+        row2.append({"text": "🕰️ History", "callback_data": f"hist:{etype}:{eid}"[:64]})
+        row2.append({"text": "🛡️ Risk", "callback_data": f"risk:{etype}:{eid}"[:64]})
+        rows.append(row2)
+
+        row3: list[dict[str, Any]] = [
+            {"text": "🔄 Refresh", "callback_data": f"ref:{etype}:{eid}"[:64]}
+        ]
+        if public_url:
+            target_q = username or str(eid)
+            row3.append({"text": "🌌 Studio View", "web_app": {"url": f"{public_url}?q={target_q}"}, "style": "success"})
+        rows.append(row3)
+
+    return {"inline_keyboard": rows}
+
+
+def _tr(label: str, value: str) -> str:
+    return f"<tr><td><b>{_esc(label)}</b></td><td>{value}</td></tr>"
+
+
+def render_intel_rich_html(
+    intel: dict[str, Any],
+    history: list[dict[str, Any]] | None = None,
+    new_changes: list[dict[str, Any]] | None = None,
+    bot_username: str = "GalacticIntel_bot",
+) -> str:
+    etype = intel.get("entity_type", "user")
+    type_labels = {
+        "user": "👤 User Intelligence",
+        "bot": "🤖 Bot Intelligence",
+        "channel": "📢 Channel Intelligence",
+        "supergroup": "👥 Supergroup Intelligence",
+        "forum": "📬 Forum Supergroup Intelligence",
+        "group": "👥 Group Intelligence",
+        "contact": "📇 Contact Intelligence",
+    }
+    risk = intel.get("risk") or {"score": 60, "label": "Clean", "emoji": "✅"}
+    header = f"<h3>🌌 Galactic Intel · {_esc(type_labels.get(etype, 'Entity Intel'))}</h3>"
+    status_line = (
+        f"<p>{_esc(risk['emoji'])} <b>Trust Score:</b> <code>{risk['score']}/100</code> ({_esc(risk['label'])})"
+        f" · 🔎 Lookups: <code>{intel.get('lookup_count', 1)}</code></p>"
+    )
+
+    if etype == "contact" and not intel.get("entity_id"):
+        t_rows = "".join([
+            _tr("👤 Name", _esc(intel.get("full_name", "Phone Lookup"))),
+            _tr("📱 Mobile", f"<code>{_esc(intel.get('formatted_phone') or intel.get('phone_number'))}</code>"),
+            _tr("🌍 Country", _esc(intel.get("country", "International"))),
+            _tr("🔗 Dial Code", f"<code>{_esc(intel.get('dial_code', 'Unknown'))}</code>"),
+            _tr("🪪 Telegram ID", "<i>Not Shared / Private</i>"),
+        ])
+        return f"{header}{status_line}<table bordered striped compact><tr><th>Field</th><th>Value</th></tr>{t_rows}</table><footer>🌌 @{_esc(bot_username)} · Contact Lookup</footer>"
+
+    # Identity table
+    eid = intel.get("entity_id")
+    usernames = intel.get("all_usernames") or ([] if not intel.get("username") else [intel["username"]])
+    un_str = ", ".join(f"@{_esc(u)}" for u in usernames) if usernames else "<i>None</i>"
+    badges_str = " · ".join(_esc(b) for b in (intel.get("badges") or ["Standard"]))
+    pfp_count = int(intel.get("pfp_count") or 0)
+    pfp_str = f"🖼️ {pfp_count} available{' (Video)' if intel.get('has_video_pfp') else ''}" if pfp_count else "⬜ None"
+
+    id_rows = [
+        _tr("🪪 Entity ID", f"<code>{_esc(eid)}</code>"),
+        _tr("👤 Name / Title", _esc(intel.get("full_name") or intel.get("title"))),
+        _tr("🔗 Username(s)", un_str),
+        _tr("✨ Type & Badges", badges_str),
+        _tr("🖼️ Profile Media", pfp_str),
+    ]
+    if intel.get("members_count"):
+        online = intel.get("online_count")
+        mem_txt = f"<code>{intel['members_count']:,}</code>" + (f" (🟢 {online:,} online)" if online else "")
+        id_rows.append(_tr("👥 Members", mem_txt))
+    if intel.get("admins_count"):
+        id_rows.append(_tr("👑 Visible Admins", f"<code>{intel['admins_count']}</code>"))
+
+    # Telemetry table
+    net_rows = [
+        _tr("🌍 Datacenter", _esc(intel.get("datacenter") or "Unknown")),
+        _tr("🗺️ Region", _esc(intel.get("region") or "Unknown")),
+        _tr("🗓️ Created", _esc(intel.get("created_str") or "Unknown")),
+        _tr("⏳ Account Age", _esc(intel.get("age_str") or "Unknown")),
+        _tr("🔎 Data Source", f"<i>{_esc(intel.get('source', 'Hybrid'))}</i>"),
+    ]
+    if etype in ("user", "bot"):
+        net_rows.append(_tr("👀 Last Seen", _esc(intel.get("last_seen") or "Unknown")))
+        if intel.get("lang_code"):
+            net_rows.append(_tr("🌐 Language", f"<code>{_esc(intel['lang_code'].upper())}</code>"))
+        phone_txt = "<i>🔒 Hidden by Privacy</i>" if intel.get("phone_hidden_by_admin") else (
+            f"<code>{_esc(intel['phone_number'])}</code>" if intel.get("phone_number") else "<i>Hidden / Private</i>"
+        )
+        net_rows.append(_tr("📱 Phone", phone_txt))
+        if intel.get("accent_color"):
+            net_rows.append(_tr("🎨 Accent Color", _esc(intel["accent_color"])))
+        if intel.get("personal_channel"):
+            pch = intel["personal_channel"]
+            pch_lbl = _esc(pch.get("title", "Channel"))
+            if pch.get("username"):
+                pch_lbl = f'<a href="https://t.me/{_esc(pch["username"])}">{pch_lbl}</a>'
+            net_rows.append(_tr("📢 Personal Channel", pch_lbl))
+        if intel.get("stargifts_count"):
+            net_rows.append(_tr("🎁 Star Gifts", f"<code>{intel['stargifts_count']}</code>"))
+        if intel.get("common_chats_count") is not None:
+            net_rows.append(_tr("🤝 Common Chats", f"<code>{intel['common_chats_count']}</code>"))
+        if etype == "bot" and intel.get("bot_features"):
+            net_rows.append(_tr("⚙️ Bot Capabilities", _esc(" · ".join(intel["bot_features"]))))
+        if intel.get("privacy_flags"):
+            net_rows.append(_tr("🔒 Privacy Flags", _esc(", ".join(intel["privacy_flags"]))))
+    else:
+        if intel.get("linked_chat_id"):
+            net_rows.append(_tr("🔗 Linked Chat", f"<code>{intel['linked_chat_id']}</code>"))
+        if intel.get("stickerset"):
+            net_rows.append(_tr("🎭 Sticker Set", _esc(intel["stickerset"])))
+        if intel.get("boosts_applied"):
+            net_rows.append(_tr("⚡ Boosts", f"<code>{intel['boosts_applied']}</code>"))
+        if intel.get("flags"):
+            net_rows.append(_tr("🚩 Chat Flags", _esc(" · ".join(intel["flags"]))))
+
+    tbl1 = f"<table bordered striped compact><caption>Identity Overview</caption><tr><th>Field</th><th>Value</th></tr>{''.join(id_rows)}</table>"
+    tbl2 = f"<table bordered striped compact><caption>DC, Creation &amp; Telemetry</caption><tr><th>Metric</th><th>Details</th></tr>{''.join(net_rows)}</table>"
+
+    extra_blocks = []
+    if intel.get("bio"):
+        extra_blocks.append(f"<blockquote><b>📝 Bio / Description:</b><br>{_esc(intel['bio'][:600])}</blockquote>")
+
+    if new_changes:
+        chg_lines = "<br>".join(
+            f"• <b>{_esc(c['field'])}</b>: <code>{_esc(c['old'] or '∅')}</code> ➔ <code>{_esc(c['new'] or '∅')}</code>"
+            for c in new_changes
+        )
+        extra_blocks.append(f"<blockquote expandable><b>🔔 New Changes Detected Now:</b><br>{chg_lines}</blockquote>")
+    elif history:
+        h_lines = "<br>".join(
+            f"• [{_short_ts(h.get('detected_at'))}] <b>{_esc(h['field_name'])}</b>: <code>{_esc(h.get('old_value') or '∅')}</code> ➔ <code>{_esc(h.get('new_value') or '∅')}</code>"
+            for h in history[:5]
+        )
+        extra_blocks.append(f"<blockquote expandable><b>🕰️ Recent History ({len(history)} recorded):</b><br>{h_lines}</blockquote>")
+
+    footer = f"<footer>🌌 @{_esc(bot_username)} · Galactic Intelligence Engine</footer>"
+    return f"{header}{status_line}{tbl1}{tbl2}{''.join(extra_blocks)}{footer}"
+
+
+def render_intel_fallback_html(intel: dict[str, Any], bot_username: str = "GalacticIntel_bot") -> str:
+    """Clean classic Telegram HTML (safe for Inline Queries & non-Rich fallback)."""
+    etype = intel.get("entity_type", "user")
+    risk = intel.get("risk") or {"score": 60, "label": "Clean", "emoji": "✅"}
+    if etype == "contact" and not intel.get("entity_id"):
+        return (
+            f"🌌 <b>Galactic Intel Bot</b>\n"
+            f"📱 <b>Contact Intelligence</b>\n\n"
+            f"┌ <b>Details</b>\n"
+            f"├ 👤 <b>Name:</b> {_esc(intel.get('full_name'))}\n"
+            f"├ 📱 <b>Mobile:</b> <code>{_esc(intel.get('formatted_phone') or intel.get('phone_number'))}</code>\n"
+            f"├ 🌍 <b>Country:</b> {_esc(intel.get('country'))}\n"
+            f"└ 🔗 <b>Dial Code:</b> <code>{_esc(intel.get('dial_code'))}</code>\n"
+            f"<i>🌌 @{_esc(bot_username)}</i>"
+        )
+
+    un = f"@{_esc(intel['username'])}" if intel.get("username") else "<i>None</i>"
+    lines = [
+        f"🌌 <b>Galactic Intel Bot</b>",
+        f"🪪 <b>{_esc(etype.title())} Intelligence</b> · {_esc(risk['emoji'])} <b>{risk['score']}/100 ({_esc(risk['label'])})</b>\n",
+        f"┌ <b>Identity</b>",
+        f"├ 🪪 <b>ID:</b> <code>{_esc(intel.get('entity_id'))}</code>",
+        f"├ 👤 <b>Name:</b> {_esc(intel.get('full_name') or intel.get('title'))}",
+        f"├ 🔗 <b>Username:</b> {un}",
+        f"├ ✨ <b>Badges:</b> {_esc(' · '.join(intel.get('badges') or ['Standard']))}",
+        f"└ 🖼️ <b>PFPs:</b> {int(intel.get('pfp_count') or 0)} available\n",
+        f"┌ <b>DC &amp; Telemetry</b>",
+        f"├ 🌍 <b>DC:</b> {_esc(intel.get('datacenter') or 'Unknown')}",
+        f"├ 🗓️ <b>Created:</b> {_esc(intel.get('created_str') or 'Unknown')} ({_esc(intel.get('age_str') or '?')})",
+    ]
+    if intel.get("members_count"):
+        lines.append(f"├ 👥 <b>Members:</b> {intel['members_count']:,}")
+    if intel.get("last_seen"):
+        lines.append(f"├ 👀 <b>Last Seen:</b> {_esc(intel['last_seen'])}")
+    if intel.get("stargifts_count"):
+        lines.append(f"├ 🎁 <b>Star Gifts:</b> {intel['stargifts_count']}")
+    lines.append(f"└ 🔎 <b>Source:</b> <i>{_esc(intel.get('source', 'Hybrid'))}</i>")
+    if intel.get("bio"):
+        lines.append(f"\n📝 <b>Bio:</b> {_esc(intel['bio'][:300])}")
+    lines.append(f"\n<i>🌌 @{_esc(bot_username)}</i>")
+    return "\n".join(lines)
+
+
+def render_intel_compact_html(intel: dict[str, Any], bot_username: str = "GalacticIntel_bot") -> str:
+    risk = intel.get("risk") or {"score": 60, "label": "Clean", "emoji": "✅"}
+    un = f"@{_esc(intel['username'])}" if intel.get("username") else "None"
+    return (
+        f"🌌 <b>Galactic ID Card</b>\n"
+        f"🆔 <b>{_esc(intel.get('full_name') or intel.get('title'))}</b>\n"
+        f"├ 🪪 <b>ID:</b> <code>{_esc(intel.get('entity_id') or intel.get('phone_number'))}</code>\n"
+        f"├ 🔗 <b>Username:</b> {un}\n"
+        f"├ 🌍 <b>DC:</b> {_esc(intel.get('datacenter') or 'N/A')}\n"
+        f"├ 🗓️ <b>Created:</b> {_esc(intel.get('created_str') or 'N/A')}\n"
+        f"└ 🛡️ <b>Trust:</b> {_esc(risk['emoji'])} {risk['score']}/100 ({_esc(risk['label'])})\n"
+        f"<i>🌌 @{_esc(bot_username)}</i>"
+    )
+
+
+def render_compare_rich_html(cmp_data: dict[str, Any], bot_username: str = "GalacticIntel_bot") -> tuple[str, str]:
+    a, b, s = cmp_data["a"], cmp_data["b"], cmp_data["summary"]
+    rows = "".join([
+        f"<tr><td><b>Name</b></td><td>{_esc(a['full_name'])}</td><td>{_esc(b['full_name'])}</td></tr>",
+        f"<tr><td><b>ID</b></td><td><code>{_esc(a.get('entity_id'))}</code></td><td><code>{_esc(b.get('entity_id'))}</code></td></tr>",
+        f"<tr><td><b>Username</b></td><td>@{_esc(a.get('username') or 'none')}</td><td>@{_esc(b.get('username') or 'none')}</td></tr>",
+        f"<tr><td><b>Type</b></td><td>{_esc(a.get('entity_type'))}</td><td>{_esc(b.get('entity_type'))}</td></tr>",
+        f"<tr><td><b>DC</b></td><td>DC {_esc(a.get('dc_id') or '?')}</td><td>DC {_esc(b.get('dc_id') or '?')}</td></tr>",
+        f"<tr><td><b>Age</b></td><td>{_esc(a.get('age_str') or '?')}</td><td>{_esc(b.get('age_str') or '?')}</td></tr>",
+        f"<tr><td><b>Trust Score</b></td><td>{_esc(a['risk']['emoji'])} {a['risk']['score']}/100</td><td>{_esc(b['risk']['emoji'])} {b['risk']['score']}/100</td></tr>",
+        f"<tr><td><b>PFPs</b></td><td>{a.get('pfp_count', 0)}</td><td>{b.get('pfp_count', 0)}</td></tr>",
+    ])
+    rich = (
+        f"<h3>⚖️ Galactic Side-by-Side Comparison</h3>"
+        f"<p>🌍 <b>Same DC:</b> {'✅ Yes' if s['same_dc'] else '❌ No'} · ⏳ <b>Age Gap:</b> {_esc(s['age_diff'])} · 🏆 <b>Higher Trust:</b> {_esc(s['safer'])}</p>"
+        f"<table bordered striped compact><tr><th>Metric</th><th>Target A</th><th>Target B</th></tr>{rows}</table>"
+        f"<footer>🌌 @{_esc(bot_username)} · Comparison Engine</footer>"
+    )
+    fallback = (
+        f"⚖️ <b>Comparison</b>\n"
+        f"• A: <b>{_esc(a['full_name'])}</b> (<code>{a.get('entity_id')}</code>, Trust {a['risk']['score']}/100)\n"
+        f"• B: <b>{_esc(b['full_name'])}</b> (<code>{b.get('entity_id')}</code>, Trust {b['risk']['score']}/100)\n"
+        f"• Same DC: {'Yes' if s['same_dc'] else 'No'} | Gap: {_esc(s['age_diff'])}"
+    )
+    return rich, fallback
+
+
+def render_history_rich_html(title: str, eid: int | str, history: list[dict[str, Any]], bot_username: str = "GalacticIntel_bot") -> tuple[str, str]:
+    if not history:
+        msg = f"🕰️ <b>History for {_esc(title)} (<code>{_esc(eid)}</code>)</b>\nNo name, username, bio, or PFP changes recorded yet. Every future lookup automatically tracks changes!"
+        return f"<h3>🕰️ Change History</h3><p>{msg}</p>", msg
+    rows = "".join(
+        f"<tr><td><code>{_short_ts(h.get('detected_at'))}</code></td><td><b>{_esc(h['field_name'])}</b></td><td>{_esc(h.get('old_value') or '∅')} ➔ <b>{_esc(h.get('new_value') or '∅')}</b></td></tr>"
+        for h in history[:15]
+    )
+    rich = (
+        f"<h3>🕰️ Galactic History Timeline · {_esc(title)}</h3>"
+        f"<p>ID: <code>{_esc(eid)}</code> · {len(history)} tracked changes</p>"
+        f"<table bordered striped compact><tr><th>When</th><th>Field</th><th>Change</th></tr>{rows}</table>"
+        f"<footer>🌌 @{_esc(bot_username)} · Change Tracker</footer>"
+    )
+    fb_lines = [f"🕰️ <b>History: {_esc(title)}</b> (<code>{_esc(eid)}</code>)"]
+    for h in history[:10]:
+        fb_lines.append(f"• [{_short_ts(h.get('detected_at'))}] <b>{_esc(h['field_name'])}</b>: {_esc(h.get('old_value') or '∅')} ➔ {_esc(h.get('new_value') or '∅')}")
+    return rich, "\n".join(fb_lines)
+
+
+def render_risk_rich_html(intel: dict[str, Any], bot_username: str = "GalacticIntel_bot") -> tuple[str, str]:
+    risk = intel["risk"]
+    rows = "".join(
+        f"<tr><td>{idx + 1}</td><td>{_esc(sig)}</td></tr>"
+        for idx, sig in enumerate(risk.get("signals") or ["Standard baseline account signals"])
+    )
+    rich = (
+        f"<h3>🛡️ Galactic Risk Radar · {_esc(intel.get('full_name'))}</h3>"
+        f"<p>{_esc(risk['emoji'])} <b>Score:</b> <code>{risk['score']}/100</code> — <b>{_esc(risk['label'])}</b></p>"
+        f"<table bordered striped compact><tr><th>#</th><th>Detected Signal</th></tr>{rows}</table>"
+        f"<footer>🌌 @{_esc(bot_username)} · Trust Analyzer</footer>"
+    )
+    fb = f"🛡️ <b>Risk Radar: {_esc(intel.get('full_name'))}</b>\nScore: {risk['emoji']} <b>{risk['score']}/100 ({_esc(risk['label'])})</b>\n" + "\n".join(f"• {_esc(s)}" for s in risk.get("signals", []))
+    return rich, fb
+
+
+def render_geo_rich_html(lat: float, lon: float, title: str = "", bot_username: str = "GalacticIntel_bot") -> tuple[str, str, dict[str, Any]]:
+    gmaps = f"https://maps.google.com/?q={lat},{lon}"
+    osm = f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=15/{lat}/{lon}"
+    title_block = _tr("📍 Place", _esc(title)) if title else ""
+    rich = (
+        f"<h3>📍 Galactic Geo Intelligence</h3>"
+        f'<tg-map lat="{lat}" long="{lon}" zoom="14"/>'
+        f"<table bordered striped compact><tr><th>Coordinate</th><th>Value</th></tr>"
+        f"{title_block}{_tr('🌐 Latitude', f'<code>{lat:.6f}</code>')}{_tr('🌐 Longitude', f'<code>{lon:.6f}</code>')}</table>"
+        f"<footer>🌌 @{_esc(bot_username)} · Geo Tracker</footer>"
+    )
+    fb = f"📍 <b>Geo Coordinates</b>\nLat: <code>{lat:.6f}</code>\nLon: <code>{lon:.6f}</code>"
+    markup = {
+        "inline_keyboard": [[
+            {"text": "🗺️ Google Maps", "url": gmaps, "style": "primary"},
+            {"text": "🌍 OpenStreetMap", "url": osm, "style": "success"},
+            {"text": "📋 Copy Coords", "copy_text": {"text": f"{lat:.6f}, {lon:.6f}"}},
+        ]]
+    }
+    return rich, fb, markup

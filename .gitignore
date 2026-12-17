@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+.bot_created.json
+*.db
+*.sqlite
+*.sqlite3
+*.session
+*.session-journal
+__pycache__/
+*.pyc
+.venv/
+venv/

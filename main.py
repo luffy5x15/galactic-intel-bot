@@ -1,0 +1,285 @@
+import asyncio
+import hmac
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+from app.auth import verify_init_data
+from app.bot_api import BotApiClient
+from app.config import Settings, load_settings
+from app.db import Database
+from app.handlers import BotRouter
+from app.intel import IntelligenceService
+from app.mtproto import MtprotoBridge
+
+WEB_DIR = Path(__file__).parent / "web"
+
+settings: Settings = load_settings()
+db = Database(database_url=settings.database_url)
+bot_api = BotApiClient(settings.bot_token)
+mtproto = MtprotoBridge(settings.api_id, settings.api_hash, settings.session_string, cache_ttl=settings.cache_ttl_sec)
+intel_service = IntelligenceService(bot_api, mtproto, db)
+router: BotRouter | None = None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global router
+    await db.init()
+    bot_username = "GalacticIntel_bot"
+    if settings.bot_token:
+        me = await bot_api.call("getMe")
+        if me.get("ok"):
+            bot_username = me["result"].get("username", bot_username)
+        if settings.public_url:
+            wh_url = f"{settings.public_url}/webhook"
+            await bot_api.call("setWebhook", {
+                "url": wh_url,
+                "secret_token": settings.webhook_secret,
+                "allowed_updates": ["message", "callback_query", "inline_query"],
+                "drop_pending_updates": False,
+            })
+            await bot_api.call("setChatMenuButton", {
+                "menu_button": {
+                    "type": "web_app",
+                    "text": "🌌 Studio",
+                    "web_app": {"url": settings.public_url},
+                }
+            })
+    router = BotRouter(settings, bot_api, mtproto, intel_service, db, bot_username=bot_username)
+    try:
+        yield
+    finally:
+        await mtproto.close()
+        await bot_api.close()
+        await db.close()
+
+
+app = FastAPI(
+    title="Galactic Intel Bot",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+    lifespan=lifespan,
+)
+
+allowed_origins = ["https://web.telegram.org"]
+if settings.public_url:
+    allowed_origins.append(settings.public_url)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Content-Type", "X-Telegram-Init-Data"],
+)
+
+
+def require_tg_user(x_telegram_init_data: str = Header("", alias="X-Telegram-Init-Data")) -> dict[str, Any]:
+    verified = verify_init_data(x_telegram_init_data, settings.bot_token)
+    if not verified or not verified.get("user", {}).get("id"):
+        raise HTTPException(status_code=401, detail="Open this Mini App inside Telegram.")
+    return verified["user"]
+
+
+def require_admin(user: dict[str, Any] = Depends(require_tg_user)) -> dict[str, Any]:
+    if int(user["id"]) not in settings.admin_ids:
+        raise HTTPException(status_code=403, detail="Owner / Admin access required.")
+    return user
+
+
+class LookupReq(BaseModel):
+    target: str = Field(..., min_length=1, max_length=128)
+    force_refresh: bool = False
+
+
+class CompareReq(BaseModel):
+    target_a: str = Field(..., min_length=1, max_length=128)
+    target_b: str = Field(..., min_length=1, max_length=128)
+
+
+class SettingReq(BaseModel):
+    key: str = Field(..., min_length=1, max_length=64)
+    value: str = Field(..., max_length=512)
+
+
+class HiddenContactReq(BaseModel):
+    target: str = Field(..., min_length=1, max_length=128)
+
+
+class BanReq(BaseModel):
+    user_id: int
+    banned: bool
+    reason: str = Field(default="", max_length=200)
+
+
+@app.get("/")
+async def serve_webapp():
+    return FileResponse(WEB_DIR / "index.html")
+
+
+@app.get("/health")
+async def health():
+    return {
+        "ok": True,
+        "service": "Galactic Intel Bot",
+        "mtproto_enabled": mtproto.enabled,
+        "db_backend": "postgres" if db.is_pg else "sqlite",
+    }
+
+
+@app.post("/webhook")
+async def telegram_webhook(
+    update: dict[str, Any],
+    x_telegram_bot_api_secret_token: str = Header("", alias="X-Telegram-Bot-Api-Secret-Token"),
+):
+    if settings.webhook_secret and not hmac.compare_digest(x_telegram_bot_api_secret_token, settings.webhook_secret):
+        raise HTTPException(status_code=403, detail="Invalid webhook secret")
+    if router:
+        asyncio.create_task(router.handle_update(update))
+    return {"ok": True}
+
+
+# ---------------- PUBLIC MINI APP INTELLIGENCE API ----------------
+
+@app.get("/api/intel/me")
+async def intel_me(user: dict[str, Any] = Depends(require_tg_user)):
+    uid = int(user["id"])
+    return {
+        "ok": True,
+        "user": user,
+        "is_admin": uid in settings.admin_ids,
+        "is_owner": uid == settings.owner_id,
+        "mtproto_enabled": mtproto.enabled,
+        "bot_username": router.bot_username if router else "GalacticIntel_bot",
+    }
+
+
+@app.post("/api/intel/lookup")
+async def intel_lookup(req: LookupReq, user: dict[str, Any] = Depends(require_tg_user)):
+    uid = int(user["id"])
+    banned, reason = await db.is_user_banned(uid)
+    if banned and uid not in settings.admin_ids:
+        raise HTTPException(status_code=403, detail=f"Banned: {reason or 'Policy violation'}")
+    await db.touch_user(uid, user.get("first_name", ""), user.get("username", ""), inc_lookup=True)
+    return await intel_service.lookup(req.target, actor_id=uid, force_refresh=req.force_refresh)
+
+
+@app.post("/api/intel/compare")
+async def intel_compare(req: CompareReq, user: dict[str, Any] = Depends(require_tg_user)):
+    uid = int(user["id"])
+    banned, reason = await db.is_user_banned(uid)
+    if banned and uid not in settings.admin_ids:
+        raise HTTPException(status_code=403, detail=f"Banned: {reason or 'Policy violation'}")
+    return await intel_service.compare(req.target_a, req.target_b, actor_id=uid)
+
+
+@app.get("/api/intel/pfp/{target}")
+async def intel_pfp_proxy(target: str, init_data: str = Query("")):
+    verified = verify_init_data(init_data, settings.bot_token)
+    if not verified:
+        raise HTTPException(status_code=401, detail="Auth required")
+    arg: str | int = int(target) if target.lstrip("-").isdigit() else target.lstrip("@")
+    photos = await mtproto.download_pfps(arg, limit=1)
+    if photos:
+        blob, fname = photos[0]
+        media_type = "video/mp4" if fname.endswith(".mp4") else "image/jpeg"
+        return Response(content=blob, media_type=media_type, headers={"Cache-Control": "public, max-age=300"})
+    if isinstance(arg, int) and arg > 0:
+        ph = await bot_api.call("getUserProfilePhotos", {"user_id": arg, "limit": 1})
+        if ph.get("ok") and ph["result"].get("photos"):
+            fid = ph["result"]["photos"][0][-1]["file_id"]
+            dl = await bot_api.download_file_by_id(fid)
+            if dl:
+                return Response(content=dl[0], media_type=dl[1], headers={"Cache-Control": "public, max-age=300"})
+    raise HTTPException(status_code=404, detail="No profile photo")
+
+
+# ---------------- OWNER / ADMIN CONTROL STUDIO API ----------------
+
+@app.get("/api/admin/overview")
+async def admin_overview(_: dict[str, Any] = Depends(require_admin)):
+    return {
+        "ok": True,
+        "stats": await db.get_stats(),
+        "settings": await db.get_settings(),
+        "hidden_contacts": await db.list_hidden_contacts(),
+        "mtproto_enabled": mtproto.enabled,
+        "db_backend": "postgres" if db.is_pg else "sqlite",
+    }
+
+
+@app.get("/api/admin/snapshots")
+async def admin_snapshots(
+    entity_type: str = "all",
+    q: str = "",
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    _: dict[str, Any] = Depends(require_admin),
+):
+    rows = await db.list_snapshots(entity_type=entity_type, q=q, limit=limit, offset=offset)
+    return {"ok": True, "rows": rows}
+
+
+@app.delete("/api/admin/snapshots/{entity_key:path}")
+async def admin_delete_snapshot(entity_key: str, _: dict[str, Any] = Depends(require_admin)):
+    await db.delete_snapshot(entity_key)
+    return {"ok": True}
+
+
+@app.get("/api/admin/contacts")
+async def admin_contacts(q: str = "", _: dict[str, Any] = Depends(require_admin)):
+    rows = await db.list_contacts(q=q, limit=100, offset=0)
+    return {"ok": True, "rows": rows}
+
+
+@app.post("/api/admin/setting")
+async def admin_update_setting(req: SettingReq, _: dict[str, Any] = Depends(require_admin)):
+    allowed_keys = {
+        "AUTO_SAVE_SNAPSHOTS",
+        "RICH_UI_ENABLED",
+        "EPHEMERAL_GROUP_REPLIES",
+        "INLINE_MODE_ENABLED",
+        "GROUP_LOOKUP_ENABLED",
+        "MULTI_PFP_MAX",
+        "HISTORY_TRACKING_ENABLED",
+    }
+    if req.key not in allowed_keys:
+        raise HTTPException(status_code=400, detail="Unsupported setting key")
+    await db.set_setting(req.key, req.value)
+    return {"ok": True, "key": req.key, "value": req.value}
+
+
+@app.post("/api/admin/hidden-contact")
+async def admin_hide_contact(req: HiddenContactReq, _: dict[str, Any] = Depends(require_admin)):
+    await db.add_hidden_contact(req.target, req.target)
+    return {"ok": True, "hidden_contacts": await db.list_hidden_contacts()}
+
+
+@app.delete("/api/admin/hidden-contact")
+async def admin_unhide_contact(target: str = Query(...), _: dict[str, Any] = Depends(require_admin)):
+    await db.remove_hidden_contact(target)
+    return {"ok": True, "hidden_contacts": await db.list_hidden_contacts()}
+
+
+@app.post("/api/admin/ban")
+async def admin_ban_user(req: BanReq, _: dict[str, Any] = Depends(require_admin)):
+    await db.set_user_ban(req.user_id, req.banned, req.reason)
+    return {"ok": True}
+
+
+@app.get("/api/admin/test-mtproto")
+async def admin_test_mtproto(_: dict[str, Any] = Depends(require_admin)):
+    if not mtproto.enabled:
+        return {"ok": False, "message": "MTProto credentials not configured"}
+    res = await mtproto.inspect_peer(settings.owner_id, bypass_cache=True)
+    if res:
+        return {"ok": True, "message": f"Connected as bridge · Inspected {res.get('full_name')} (DC {res.get('dc_id')})"}
+    return {"ok": False, "message": "MTProto client failed to connect"}

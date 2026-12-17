@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Galactic Intel Studio</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: #050811;
+      --surface: #0b1120;
+      --surface-2: rgba(17, 26, 46, 0.78);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --green: #10b981;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --border: rgba(148, 163, 184, 0.16);
+      --radius: 16px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Inter, sans-serif;
+      background:
+        radial-gradient(620px 320px at 85% -10%, rgba(56, 189, 248, 0.16), transparent 65%),
+        radial-gradient(500px 280px at 5% 15%, rgba(129, 140, 248, 0.12), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 12px 12px 86px;
+      line-height: 1.45;
+    }
+    .container { max-width: 820px; margin: 0 auto; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .hero {
+      background: linear-gradient(145deg, rgba(20, 31, 58, 0.9), rgba(11, 17, 32, 0.95));
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 14px 16px;
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .hero-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .avatar {
+      width: 42px; height: 42px; border-radius: 50%;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      display: grid; place-items: center; font-weight: 800; color: #040812; overflow: hidden; flex-shrink: 0;
+    }
+    .avatar img { width: 100%; height: 100%; object-fit: cover; }
+    .hero-title { font-weight: 700; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .hero-sub { font-size: 12px; color: var(--muted); }
+    .badge {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 4px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      background: rgba(56, 189, 248, 0.14); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.25);
+    }
+    .badge.green { background: rgba(16, 185, 129, 0.14); color: var(--green); border-color: rgba(16, 185, 129, 0.28); }
+    .badge.amber { background: rgba(245, 158, 11, 0.14); color: var(--amber); border-color: rgba(245, 158, 11, 0.28); }
+    .badge.red { background: rgba(239, 68, 68, 0.14); color: var(--red); border-color: rgba(239, 68, 68, 0.28); }
+
+    .card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      margin-bottom: 12px;
+      backdrop-filter: blur(12px);
+    }
+    .card-h { font-size: 13px; font-weight: 700; color: var(--text); margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
+    .search-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .input {
+      flex: 1; min-width: 140px; padding: 10px 12px; border-radius: 12px;
+      border: 1px solid var(--border); background: rgba(5, 8, 17, 0.78); color: var(--text);
+      font-size: 13.5px; outline: none;
+    }
+    .input:focus { border-color: var(--accent); }
+    .btn {
+      padding: 10px 14px; border-radius: 12px; border: none; font-size: 13px; font-weight: 600;
+      cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #040812;
+    }
+    .btn.ghost { background: rgba(148, 163, 184, 0.14); color: var(--text); border: 1px solid var(--border); }
+    .btn.green { background: var(--green); color: #04130d; }
+    .btn.red { background: var(--red); color: #fff; }
+    .btn.sm { padding: 7px 10px; font-size: 12px; border-radius: 9px; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .kv-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    .kv-table tr { border-bottom: 1px solid var(--border); }
+    .kv-table tr:last-child { border-bottom: none; }
+    .kv-table th { text-align: left; color: var(--muted); font-weight: 600; padding: 7px 6px; width: 38%; }
+    .kv-table td { padding: 7px 6px; word-break: break-word; }
+
+    .profile-head { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; }
+    .pfp-large { width: 62px; height: 62px; border-radius: 16px; background: rgba(56,189,248,0.12); border: 1px solid var(--border); display: grid; place-items: center; font-size: 24px; overflow: hidden; flex-shrink: 0; }
+    .pfp-large img { width: 100%; height: 100%; object-fit: cover; }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+    .kpi { background: var(--surface-2); border: 1px solid var(--border); border-radius: 14px; padding: 10px; text-align: center; }
+    .kpi-v { font-size: 18px; font-weight: 800; color: var(--accent); }
+    .kpi-l { font-size: 11px; color: var(--muted); }
+
+    .tab-bar {
+      position: fixed; bottom: 0; left: 0; right: 0;
+      background: rgba(11, 17, 32, 0.96); backdrop-filter: blur(16px);
+      border-top: 1px solid var(--border);
+      display: flex; justify-content: space-around; padding: 8px 6px calc(8px + env(safe-area-inset-bottom));
+      z-index: 50;
+    }
+    .tab-btn {
+      flex: 1; background: none; border: none; color: var(--muted);
+      display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    .tab-btn.active { color: var(--accent); }
+    .tab-btn .ico { font-size: 17px; }
+    .section { display: none; }
+    .section.active { display: block; }
+
+    .set-row { display: flex; justify-content: space-between; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--border); gap: 10px; }
+    .set-row:last-child { border-bottom: none; }
+    .set-lbl { font-size: 13px; font-weight: 600; }
+    .set-sub { font-size: 11px; color: var(--muted); }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .toast {
+      position: fixed; top: 14px; left: 50%; transform: translateX(-50%);
+      background: #0f172a; border: 1px solid var(--accent); color: var(--text);
+      padding: 9px 14px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+      opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 100;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="hero">
+      <div class="hero-left">
+        <div class="avatar" id="hdrAvatar">G</div>
+        <div style="min-width:0;">
+          <div class="hero-title" id="hdrName">Galactic Intel Studio</div>
+          <div class="hero-sub mono" id="hdrSub">Connecting to Telegram…</div>
+        </div>
+      </div>
+      <span class="badge" id="hdrBadge">Explorer</span>
+    </div>
+
+    <div id="authNotice" class="card" style="display:none;">
+      <div class="card-h">🔒 Open Inside Telegram</div>
+      <p style="font-size:13px; color:var(--muted);">Launch this Mini App directly from <b>@GalacticIntel_bot</b> to authenticate your Telegram session securely.</p>
+    </div>
+
+    <!-- TAB 1: INSPECT -->
+    <div class="section active" id="tab-inspect">
+      <div class="card">
+        <div class="card-h"><span>🔍 Entity Intelligence Lookup</span><span class="badge" id="engineBadge">Bot API 10.5</span></div>
+        <div class="search-row">
+          <input class="input" id="lookupInput" placeholder="@username, user_id, -100chat, t.me/link or +phone…" onkeydown="if(event.key==='Enter') runLookup()" />
+          <button class="btn" id="lookupBtn" onclick="runLookup()">Inspect</button>
+        </div>
+        <div class="chip-row">
+          <button class="btn ghost sm" onclick="quickLookup('me')">🪪 My Intel</button>
+          <button class="btn ghost sm" onclick="quickLookup('@GalacticIntel_bot')">🤖 Bot Self</button>
+          <button class="btn ghost sm" onclick="quickLookup('@Telegram')">✈️ @Telegram</button>
+        </div>
+      </div>
+      <div id="lookupResult"></div>
+    </div>
+
+    <!-- TAB 2: COMPARE -->
+    <div class="section" id="tab-compare">
+      <div class="card">
+        <div class="card-h">⚖️ Side-by-Side Comparison</div>
+        <div class="search-row" style="margin-bottom:8px;">
+          <input class="input" id="cmpA" placeholder="Target A (@user or ID)" />
+          <input class="input" id="cmpB" placeholder="Target B (@user or ID)" />
+        </div>
+        <button class="btn" style="width:100%;" id="cmpBtn" onclick="runCompare()">Compare Entities</button>
+      </div>
+      <div id="compareResult"></div>
+    </div>
+
+    <!-- TAB 3: GUIDE & TOOLS -->
+    <div class="section" id="tab-tools">
+      <div class="card">
+        <div class="card-h">📖 Bot Commands &amp; Capabilities</div>
+        <table class="kv-table">
+          <tr><th>/start</th><td>Colored Peer Picker (User, Bot, Group, Channel, Contact, Geo)</td></tr>
+          <tr><th>/info [target]</th><td>Full Bordered Rich HTML Dossier + Multi-PFP + Risk Score</td></tr>
+          <tr><th>/id</th><td>Chat, Topic, Message, Reply &amp; Forward Origin IDs</td></tr>
+          <tr><th>/compare a b</th><td>Age Gap, DC Match &amp; Trust Comparison</td></tr>
+          <tr><th>/history [target]</th><td>Name, @Username, Bio &amp; PFP Change Log</td></tr>
+          <tr><th>/risk [target]</th><td>Automated Trust &amp; Risk Radar (0–100)</td></tr>
+          <tr><th>/pfp [target]</th><td>HD Multi-PFP Media Album Downloader</td></tr>
+          <tr><th>Inline Mode</th><td>Type <span class="mono">@GalacticIntel_bot query</span> in any chat</td></tr>
+        </table>
+      </div>
+    </div>
+
+    <!-- TAB 4: OWNER CONTROL STUDIO -->
+    <div class="section" id="tab-admin">
+      <div class="kpi-grid">
+        <div class="kpi"><div class="kpi-v" id="kSnaps">0</div><div class="kpi-l">Snapshots</div></div>
+        <div class="kpi"><div class="kpi-v" id="kHist">0</div><div class="kpi-l">Changes</div></div>
+        <div class="kpi"><div class="kpi-v" id="kUsers">0</div><div class="kpi-l">Users</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-h"><span>⚙️ Bot Runtime Settings</span><button class="btn ghost sm" onclick="testMtproto()">🧪 Test MTProto</button></div>
+        <div id="settingsBox"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-h">🔒 Hidden Phone Privacy List</div>
+        <div class="search-row">
+          <input class="input mono" id="hideTargetInp" placeholder="User ID or @username…" />
+          <button class="btn red sm" onclick="addHidden()">Hide</button>
+        </div>
+        <div class="chip-row" id="hiddenList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-h"><span>🗂️ Saved Snapshots Archive</span><button class="btn ghost sm" onclick="loadSnapshots()">🔄</button></div>
+        <div class="search-row" style="margin-bottom:8px;">
+          <input class="input" id="snapQuery" placeholder="Filter saved snapshots…" oninput="loadSnapshots()" />
+        </div>
+        <div id="snapList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-h">🔨 User Ban Control</div>
+        <div class="search-row">
+          <input class="input mono" id="banUid" type="number" placeholder="User ID" />
+          <input class="input" id="banReason" placeholder="Reason (optional)" />
+          <button class="btn red sm" onclick="setBan(true)">Ban</button>
+          <button class="btn green sm" onclick="setBan(false)">Unban</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <nav class="tab-bar">
+    <button class="tab-btn active" data-tab="inspect" onclick="switchTab('inspect')"><span class="ico">🔍</span><span>Inspect</span></button>
+    <button class="tab-btn" data-tab="compare" onclick="switchTab('compare')"><span class="ico">⚖️</span><span>Compare</span></button>
+    <button class="tab-btn" data-tab="tools" onclick="switchTab('tools')"><span class="ico">📖</span><span>Guide</span></button>
+    <button class="tab-btn" id="adminTabBtn" data-tab="admin" style="display:none;" onclick="switchTab('admin')"><span class="ico">👑</span><span>Studio</span></button>
+  </nav>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const tg = window.Telegram?.WebApp;
+    if (tg) { tg.ready(); tg.expand(); }
+
+    let ME = null;
+
+    function esc(v) {
+      return String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    function toast(msg) {
+      const t = document.getElementById("toast");
+      t.textContent = msg;
+      t.classList.add("show");
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => t.classList.remove("show"), 2600);
+    }
+
+    async function copyVal(text) {
+      try { await navigator.clipboard.writeText(String(text)); toast("Copied: " + text); }
+      catch { toast(String(text)); }
+    }
+
+    function getInitData() {
+      return tg?.initData || "";
+    }
+
+    async function api(path, opts = {}) {
+      const headers = Object.assign({
+        "Content-Type": "application/json",
+        "X-Telegram-Init-Data": getInitData()
+      }, opts.headers || {});
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      let data = null;
+      try { data = await res.json(); } catch {}
+      if (!res.ok) throw new Error(data?.detail || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function switchTab(name) {
+      document.querySelectorAll(".section").forEach(s => s.classList.remove("active"));
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+      document.getElementById("tab-" + name)?.classList.add("active");
+      document.querySelector(`.tab-btn[data-tab="${name}"]`)?.classList.add("active");
+      if (name === "admin") loadAdminOverview();
+    }
+
+    function quickLookup(q) {
+      const val = q === "me" ? String(ME?.user?.id || "") : q;
+      if (!val) return;
+      document.getElementById("lookupInput").value = val;
+      runLookup();
+    }
+
+    async function runLookup(force = false) {
+      const inp = document.getElementById("lookupInput").value.trim();
+      if (!inp) return toast("Enter @username, ID, link, or +phone");
+      const btn = document.getElementById("lookupBtn");
+      btn.disabled = true; btn.textContent = "…";
+      try {
+        const res = await api("/api/intel/lookup", {
+          method: "POST",
+          body: JSON.stringify({ target: inp, force_refresh: force })
+        });
+        if (!res.ok) {
+          document.getElementById("lookupResult").innerHTML = `<div class="card"><span class="badge red">Not Found</span> <span style="font-size:13px;">${esc(res.error)}</span></div>`;
+          return;
+        }
+        renderDossier(res.intel, res.history || []);
+      } catch (e) {
+        toast(e.message);
+      } finally {
+        btn.disabled = false; btn.textContent = "Inspect";
+      }
+    }
+
+    function renderDossier(d, hist) {
+      const eid = d.entity_id;
+      const risk = d.risk || { score: 60, label: "Clean", emoji: "✅", signals: [] };
+      const pfpTarget = encodeURIComponent(d.username || eid || "");
+      const pfpUrl = d.pfp_count > 0 && pfpTarget ? `/api/intel/pfp/${pfpTarget}?init_data=${encodeURIComponent(getInitData())}` : "";
+      const riskCls = risk.score >= 70 ? "green" : (risk.score >= 45 ? "amber" : "red");
+      const un = d.all_usernames?.length ? d.all_usernames.map(u => "@" + esc(u)).join(", ") : "None";
+
+      let histHtml = "";
+      if (hist.length) {
+        histHtml = `<div class="card"><div class="card-h">🕰️ Tracked Change History (${hist.length})</div><table class="kv-table">` +
+          hist.slice(0, 10).map(h => `<tr><th>${esc(h.field_name)}</th><td>${esc(h.old_value || "∅")} ➔ <b>${esc(h.new_value || "∅")}</b></td></tr>`).join("") +
+          `</table></div>`;
+      }
+
+      document.getElementById("lookupResult").innerHTML = `
+        <div class="card">
+          <div class="profile-head">
+            <div class="pfp-large">${pfpUrl ? `<img src="${pfpUrl}" onerror="this.remove()" />` : "🌌"}</div>
+            <div style="min-width:0; flex:1;">
+              <div style="font-weight:800; font-size:16px;">${esc(d.full_name || d.title)}</div>
+              <div class="hero-sub mono">${un}${eid ? " · " + esc(eid) : ""}</div>
+              <div class="chip-row" style="margin-top:6px;">
+                <span class="badge ${riskCls}">${esc(risk.emoji)} Trust ${risk.score}/100</span>
+                <span class="badge">${esc(d.entity_type)}</span>
+                ${eid ? `<button class="btn ghost sm" onclick="copyVal('${esc(eid)}')">📋 Copy ID</button>` : ""}
+                <button class="btn ghost sm" onclick="runLookup(true)">🔄</button>
+              </div>
+            </div>
+          </div>
+          <table class="kv-table">
+            <tr><th>Datacenter</th><td>${esc(d.datacenter || "N/A")}</td></tr>
+            <tr><th>Created</th><td>${esc(d.created_str || "N/A")} (${esc(d.age_str || "?")})</td></tr>
+            <tr><th>Data Source</th><td>${esc(d.source || "Hybrid")}</td></tr>
+            ${d.last_seen ? `<tr><th>Last Seen</th><td>${esc(d.last_seen)}</td></tr>` : ""}
+            ${d.members_count ? `<tr><th>Members</th><td class="mono">${Number(d.members_count).toLocaleString()}${d.online_count ? ` (${d.online_count} online)` : ""}</td></tr>` : ""}
+            ${d.stargifts_count ? `<tr><th>Star Gifts</th><td>${esc(d.stargifts_count)}</td></tr>` : ""}
+            ${d.common_chats_count !== undefined ? `<tr><th>Common Chats</th><td>${esc(d.common_chats_count)}</td></tr>` : ""}
+            ${d.bio ? `<tr><th>Bio</th><td>${esc(d.bio)}</td></tr>` : ""}
+          </table>
+        </div>
+        <div class="card">
+          <div class="card-h">🛡️ Risk &amp; Trust Signals</div>
+          <div class="chip-row">${(risk.signals || ["Standard baseline"]).map(s => `<span class="badge">${esc(s)}</span>`).join("")}</div>
+        </div>
+        ${histHtml}
+      `;
+    }
+
+    async function runCompare() {
+      const a = document.getElementById("cmpA").value.trim();
+      const b = document.getElementById("cmpB").value.trim();
+      if (!a || !b) return toast("Enter both Target A and Target B");
+      const btn = document.getElementById("cmpBtn");
+      btn.disabled = true;
+      try {
+        const res = await api("/api/intel/compare", { method: "POST", body: JSON.stringify({ target_a: a, target_b: b }) });
+        if (!res.ok) return toast(res.error);
+        const { a: A, b: B, summary: S } = res;
+        document.getElementById("compareResult").innerHTML = `
+          <div class="card">
+            <div class="card-h"><span>Result Summary</span><span class="badge green">Safer: ${esc(S.safer)}</span></div>
+            <p style="font-size:12.5px; color:var(--muted); margin-bottom:10px;">Same DC: <b>${S.same_dc ? "Yes" : "No"}</b> · Age Gap: <b>${esc(S.age_diff)}</b></p>
+            <table class="kv-table">
+              <tr><th>Metric</th><th>${esc(A.full_name)}</th><th>${esc(B.full_name)}</th></tr>
+              <tr><th>ID</th><td class="mono">${esc(A.entity_id)}</td><td class="mono">${esc(B.entity_id)}</td></tr>
+              <tr><th>DC</th><td>DC ${esc(A.dc_id || "?")}</td><td>DC ${esc(B.dc_id || "?")}</td></tr>
+              <tr><th>Age</th><td>${esc(A.age_str || "?")}</td><td>${esc(B.age_str || "?")}</td></tr>
+              <tr><th>Trust Score</th><td>${esc(A.risk.score)}/100</td><td>${esc(B.risk.score)}/100</td></tr>
+              <tr><th>PFPs</th><td>${esc(A.pfp_count || 0)}</td><td>${esc(B.pfp_count || 0)}</td></tr>
+            </table>
+          </div>
+        `;
+      } catch (e) { toast(e.message); }
+      finally { btn.disabled = false; }
+    }
+
+    async function loadAdminOverview() {
+      try {
+        const d = await api("/api/admin/overview");
+        document.getElementById("kSnaps").textContent = d.stats.entity_snapshots || 0;
+        document.getElementById("kHist").textContent = d.stats.entity_history || 0;
+        document.getElementById("kUsers").textContent = d.stats.users || 0;
+
+        const boolKeys = [
+          ["AUTO_SAVE_SNAPSHOTS", "Auto-Save Snapshots"],
+          ["HISTORY_TRACKING_ENABLED", "Name/Username History Tracker"],
+          ["RICH_UI_ENABLED", "Bot API 10.5 Rich HTML"],
+          ["EPHEMERAL_GROUP_REPLIES", "Ephemeral Group Replies"],
+          ["INLINE_MODE_ENABLED", "Global Inline Mode"],
+          ["GROUP_LOOKUP_ENABLED", "Allow Group /info & /id"]
+        ];
+        document.getElementById("settingsBox").innerHTML = boolKeys.map(([k, lbl]) => {
+          const on = d.settings[k] === "true";
+          return `<div class="set-row"><div><div class="set-lbl">${esc(lbl)}</div><div class="set-sub mono">${esc(k)}</div></div>
+            <button class="btn sm ${on ? "green" : "ghost"}" onclick="toggleSetting('${k}', '${on ? "false" : "true"}')">${on ? "ON" : "OFF"}</button></div>`;
+        }).join("");
+
+        renderHidden(d.hidden_contacts || []);
+        loadSnapshots();
+      } catch (e) { toast(e.message); }
+    }
+
+    function renderHidden(list) {
+      document.getElementById("hiddenList").innerHTML = list.length
+        ? list.map(i => `<span class="badge">${esc(i.target_key)} <button class="btn red sm" style="padding:2px 6px;" onclick="removeHidden('${esc(i.target_key)}')">✕</button></span>`).join("")
+        : `<span style="font-size:12px; color:var(--muted);">No hidden numbers</span>`;
+    }
+
+    async function toggleSetting(key, value) {
+      try { await api("/api/admin/setting", { method: "POST", body: JSON.stringify({ key, value }) }); toast("Updated " + key); loadAdminOverview(); }
+      catch (e) { toast(e.message); }
+    }
+
+    async function testMtproto() {
+      try { const r = await api("/api/admin/test-mtproto"); toast(r.message); }
+      catch (e) { toast(e.message); }
+    }
+
+    async function addHidden() {
+      const target = document.getElementById("hideTargetInp").value.trim();
+      if (!target) return;
+      try { const r = await api("/api/admin/hidden-contact", { method: "POST", body: JSON.stringify({ target }) }); document.getElementById("hideTargetInp").value = ""; renderHidden(r.hidden_contacts); toast("Hidden " + target); }
+      catch (e) { toast(e.message); }
+    }
+
+    async function removeHidden(target) {
+      try { const r = await api(`/api/admin/hidden-contact?target=${encodeURIComponent(target)}`, { method: "DELETE" }); renderHidden(r.hidden_contacts); toast("Unhidden " + target); }
+      catch (e) { toast(e.message); }
+    }
+
+    async function loadSnapshots() {
+      const q = document.getElementById("snapQuery")?.value.trim() || "";
+      try {
+        const r = await api(`/api/admin/snapshots?limit=25&q=${encodeURIComponent(q)}`);
+        document.getElementById("snapList").innerHTML = (r.rows || []).map(x => `
+          <div class="set-row">
+            <div><div class="set-lbl">${esc(x.title || x.entity_key)}</div><div class="set-sub mono">${esc(x.entity_type)} · ${esc(x.entity_id || "")} · ${x.lookup_count}×</div></div>
+            <button class="btn ghost sm" onclick="quickOpen('${esc(x.username || x.entity_id || '')}')">View</button>
+          </div>
+        `).join("") || `<div style="font-size:12px; color:var(--muted);">No saved snapshots yet.</div>`;
+      } catch (e) { toast(e.message); }
+    }
+
+    function quickOpen(q) {
+      if (!q) return;
+      switchTab("inspect");
+      document.getElementById("lookupInput").value = q;
+      runLookup();
+    }
+
+    async function setBan(banned) {
+      const user_id = Number(document.getElementById("banUid").value);
+      const reason = document.getElementById("banReason").value.trim();
+      if (!user_id) return toast("Enter User ID");
+      try { await api("/api/admin/ban", { method: "POST", body: JSON.stringify({ user_id, banned, reason }) }); toast(banned ? "Banned user" : "Unbanned user"); }
+      catch (e) { toast(e.message); }
+    }
+
+    (async function boot() {
+      if (!getInitData()) {
+        document.getElementById("authNotice").style.display = "block";
+        document.getElementById("hdrSub").textContent = "Telegram Session Required";
+        return;
+      }
+      try {
+        ME = await api("/api/intel/me");
+        const u = ME.user || {};
+        const name = [u.first_name, u.last_name].filter(Boolean).join(" ") || "Explorer";
+        document.getElementById("hdrName").textContent = name;
+        document.getElementById("hdrSub").textContent = `ID: ${u.id}${u.username ? " · @" + u.username : ""}`;
+        if (u.photo_url) document.getElementById("hdrAvatar").innerHTML = `<img src="${esc(u.photo_url)}" />`;
+        else document.getElementById("hdrAvatar").textContent = name[0].toUpperCase();
+
+        document.getElementById("hdrBadge").textContent = ME.is_owner ? "👑 Owner" : (ME.is_admin ? "🛡️ Admin" : "🌌 Explorer");
+        document.getElementById("engineBadge").textContent = ME.mtproto_enabled ? "Bot API 10.5 + MTProto" : "Bot API 10.5";
+        if (ME.is_admin) document.getElementById("adminTabBtn").style.display = "flex";
+
+        const qs = new URLSearchParams(location.search);
+        if (qs.get("tab") === "admin" && ME.is_admin) switchTab("admin");
+        else if (qs.get("q")) {
+          document.getElementById("lookupInput").value = qs.get("q");
+          runLookup();
+        }
+      } catch (e) {
+        document.getElementById("authNotice").style.display = "block";
+        document.getElementById("hdrSub").textContent = e.message;
+      }
+    })();
+  </script>
+</body>
+</html>
