@@ -4,6 +4,12 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+# Python 3.14 raises RuntimeError on import-time asyncio.get_event_loop() inside pyrogram.sync
+try:
+    asyncio.get_event_loop()
+except RuntimeError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
 from pyrogram import Client, raw
 
 DC_REGIONS = {

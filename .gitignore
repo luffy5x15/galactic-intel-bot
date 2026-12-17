@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 .bot_created.json
+.render_meta.json
 *.db
 *.sqlite
 *.sqlite3
