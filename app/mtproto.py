@@ -767,36 +767,48 @@ class MtprotoBridge:
 
         results: list[dict[str, Any]] = []
         seen_sigs: set[tuple[str, str]] = set()
-        bot_handles = {"galacticintel_bot", "teleinfoappbot", "sangmata_beta_bot", "sangmata_bot", "missrose_bot", "creationdatebot", "username_to_id_bot"}
+        bot_handles = {
+            "galacticintel_bot", "teleinfoappbot", "sangmata_beta_bot", "sangmata_bot",
+            "missrose_bot", "creationdatebot", "username_to_id_bot", "coco_management_bot", "grouphelpbot",
+        }
         self_chat_names = {"@galacticintel_bot", "galactic intel bot"}
         cur_uns = {u.lstrip("@").lower() for u in (known_usernames or []) if u}
 
-        def _parse_msg_text(txt: str, mdate: int, src_name: str, require_structured: bool = True) -> None:
+        def _parse_msg_text(txt: str, mdate: int, src_name: str) -> None:
             if not txt:
                 return
+            src_handle = src_name.lstrip("@").lower()
+            # Reject multi-user admin rosters / bulk member lists to avoid attributing other users' names/handles!
+            id_nums = set(re.findall(r"(?<!\d)\d{7,15}(?!\d)", txt))
+            if len(id_nums) > 1:
+                return
+            # Strip Bio / Description section so linked channels in Bio aren't treated as user's own @username
+            head_txt = re.split(r"\n\s*(?:Bio|Description|About)\s*[:\-]", txt, maxsplit=1, flags=re.IGNORECASE)[0]
+
             for pat, ftype in [
-                (r"(?:Name|Title|First Name|Full Name|Names?)\s*[:\-]\s*([^\n|]{2,64})", "Archive Name"),
+                (r"(?:Name|Title|First Name|Full Name)\s*[:\-]\s*([^\n|]{2,64})", "Archive Name"),
                 (r"(?:Username|Handle|User)\s*[:\-]\s*@([A-Za-z0-9_]{3,32})", "Archive @Handle"),
                 (r"(?:\[\d{2}[/\-]\d{2}[/\-]\d{2,4}[^\]]*\])\s*([^\n]{2,54})", "Archive Record"),
-                (r"^(?:\d{1,2}\.|[•\-])\s*(?:[0-9/\-:]+\s+)?(@[A-Za-z0-9_]{4,32}|[A-Za-z0-9_\u0080-\uffff ]{2,42})(?:\s*\(|$)", "Archive Record"),
             ]:
-                for match in re.findall(pat, txt, flags=re.IGNORECASE | re.MULTILINE):
+                for match in re.findall(pat, head_txt, flags=re.IGNORECASE):
                     val = match.strip(" •|:-")
                     vl = val.lstrip("@").lower()
-                    if not val or vl in bot_handles or vl in ("none", "empty", "unknown"):
+                    if not val or vl in bot_handles or vl == src_handle or vl in ("none", "empty", "unknown", "(no username)"):
                         continue
-                    # Skip repeating the exact already-known current username as an archive record
-                    if ftype == "Archive @Handle" and vl in cur_uns:
+                    if val.lstrip("@").isdigit() or (ftype == "Archive @Handle" and vl in cur_uns):
+                        continue
+                    if val.startswith("@") and vl in cur_uns:
                         continue
                     sig = (ftype, vl)
                     if sig not in seen_sigs:
                         seen_sigs.add(sig)
-                        results.append({"field": ftype, "value": val, "date": mdate, "chat": src_name})
+                        out_val = f"@{val.lstrip('@')}" if ftype == "Archive @Handle" else val
+                        results.append({"field": ftype, "value": out_val, "date": mdate, "chat": src_name})
 
-            if not require_structured or any(k in txt.lower() for k in ("username", "history", "names", "id:", "first name", "sangmata", "teleinfo", "creation")):
-                for uh in re.findall(r"@([A-Za-z0-9_]{4,32})", txt):
+            if any(k in head_txt.lower() for k in ("username", "history", "names", "id:", "first name", "sangmata", "teleinfo", "creation")):
+                for uh in re.findall(r"@([A-Za-z0-9_]{4,32})", head_txt):
                     ul = uh.lower()
-                    if ul in bot_handles or ul in cur_uns:
+                    if ul in bot_handles or ul == src_handle or ul in cur_uns:
                         continue
                     sig = ("Archive @Handle", ul)
                     if sig not in seen_sigs:
