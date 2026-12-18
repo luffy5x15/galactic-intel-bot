@@ -417,6 +417,7 @@ class BotRouter:
                 dc_dec = decode_bot_file_id_dc(best_fid)
                 hint = {
                     "source": "Telegram Shared Chat Picker",
+                    "is_partial": True,
                     "entity_type": etype,
                     "entity_id": cid,
                     "peer_id": abs(int(str(cid).replace("-100", ""))),
@@ -834,9 +835,31 @@ class BotRouter:
         picker_only: bool = False,
     ) -> None:
         is_owner = uid == self.settings.owner_id
-        # Switch keyboard to 7-category Public/Private/Forum/Admin Ownership Picker for ALL users
-        kb = build_ownership_picker_keyboard(self.settings.public_url)
+        # Switch keyboard to Public/Private/Forum/Admin Ownership Picker for ALL users
+        kb = build_ownership_picker_keyboard(self.settings.public_url, is_owner=is_owner)
         if not is_owner or picker_only:
+            if not is_owner and filter_key == "left":
+                rich = (
+                    f"<h3>👻 Left Owned Vault — Session Scope Notice</h3>"
+                    f"<p>Telegram Bot API cannot read <b>left or inactive channels</b> of external accounts — not even native bots like <code>@WhatIOwnBot</code> can see left chats.</p>"
+                    f"<table bordered striped compact>"
+                    f"<tr><th>Property</th><th>Status</th></tr>"
+                    f"<tr><td><b>📱 Your Account ID</b></td><td><code>{uid}</code> (Alt / External User)</td></tr>"
+                    f"<tr><td><b>🔐 Connected Userbot Vault</b></td><td><code>{self.settings.owner_id}</code> (Only linked MTProto session can scan Left &amp; Inactive channels)</td></tr>"
+                    f"<tr><td><b>✅ What Works Here Now</b></td><td>Use the <b>7 colored buttons below</b> (Public Owned, Private Owned, Owned Forums, Admined) — works natively for <b>any</b> Telegram account!</td></tr>"
+                    f"</table>"
+                    f"<p><i>💡 Need Left Owned on this alt account too? Add a Userbot session for account <code>{uid}</code> in bot configuration.</i></p>"
+                    f"<footer>🌌 @{_esc(self.bot_username)} · Privacy &amp; Session Guard</footer>"
+                )
+                fb = (
+                    f"👻 <b>Left Owned Vault — Account Scope</b>\n"
+                    f"Telegram bots cannot inspect channels you already left unless an MTProto Userbot session is logged into your account (<code>{uid}</code>).\n"
+                    f"Active vault is currently linked to <code>{self.settings.owner_id}</code>.\n"
+                    f"All active <b>Public / Private / Forum / Admined</b> pickers below work for every account!"
+                )
+                await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=kb, reply_to_message_id=msg_id)
+                return
+
             rich = (
                 f"<h3>👑 What Do I Own &amp; Admin Picker</h3>"
                 f"<p>Select any category from the colored keyboard below to inspect your owned or admined chats separated cleanly into <b>Public</b>, <b>Private</b>, and <b>Forums</b>.</p>"
@@ -847,7 +870,7 @@ class BotRouter:
                 f"<tr><td>📬 Owned Forums</td><td>Topic Forums owned by you</td></tr>"
                 f"<tr><td>🛡️ Admined Chats</td><td>Channels &amp; Groups where you hold Admin rights</td></tr>"
                 f"</table>"
-                f"<p><i>💡 Picking any chat returns its full DC, Creation Date, Member Count, Trust Score &amp; Copy ID card.</i></p>"
+                f"<p><i>💡 Picking any chat returns its full DC, Creation Date, Member Count, Trust Score &amp; Copy ID card. (Note: 👻 Left Owned Vault only runs on Userbot-linked accounts.)</i></p>"
                 f"<footer>🌌 @{_esc(self.bot_username)} · Ownership Picker</footer>"
             )
             fb = "👑 <b>What Do I Own & Admin Picker</b>\nUse the colored keyboard below to pick your Public Owned, Private Owned, Forum, or Admined chats!"

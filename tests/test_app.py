@@ -545,6 +545,20 @@ def run_tests():
             )
             assert "Status Badges" not in hist_merged and "Passive Sighting" not in hist_merged
             assert "FOUNDER ROHAR PAY" in hist_merged and "@FounderRoharPay" in hist_merged
+
+            # 14. Alt/external account tapping Left Owned Vault gets clear Session Scope notice & safe picker
+            post_upd({
+                "update_id": 208,
+                "message": {
+                    "message_id": 20,
+                    "chat": {"id": 5005777092, "type": "private"},
+                    "from": {"id": 5005777092, "first_name": "Rias Gremory"},
+                    "text": "👻 Left Owned Vault",
+                },
+            })
+            alt_msg = [p for m, p in captured_calls if m == "sendRichMessage"][-1]
+            assert "Session Scope Notice" in alt_msg["rich_message"]["html"] and "5005777092" in alt_msg["rich_message"]["html"]
+            assert "Empire Vault" not in json.dumps(alt_msg["reply_markup"])
         finally:
             app_main.bot_api.call = orig_call
             app_main.bot_api.download_file_by_id = orig_dl

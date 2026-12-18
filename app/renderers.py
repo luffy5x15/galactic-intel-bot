@@ -94,7 +94,7 @@ _MIN_ADMIN_RIGHTS = {
 }
 
 
-def build_ownership_picker_keyboard(public_url: str = "") -> dict[str, Any]:
+def build_ownership_picker_keyboard(public_url: str = "", is_owner: bool = False) -> dict[str, Any]:
     rows: list[list[dict[str, Any]]] = [
         [
             {
@@ -195,7 +195,7 @@ def build_ownership_picker_keyboard(public_url: str = "") -> dict[str, Any]:
             {"text": "🔙 Main Peer Picker"},
         ],
     ]
-    if public_url:
+    if public_url and is_owner:
         rows[-1].insert(2, {"text": "🏰 Empire Vault", "style": "primary", "web_app": {"url": f"{public_url}?tab=empire"}})
     return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
 
