@@ -1,4 +1,8 @@
+import base64
+import hashlib
+import hmac
 import json
+import os
 import time
 from typing import Any
 import aiosqlite
@@ -91,6 +95,15 @@ SCHEMA_SQL_PG = [
         added_at DOUBLE PRECISION NOT NULL,
         last_checked_at DOUBLE PRECISION NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS user_sessions (
+        user_id BIGINT PRIMARY KEY,
+        account_id BIGINT,
+        account_name TEXT DEFAULT '',
+        account_username TEXT DEFAULT '',
+        enc_session TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        updated_at DOUBLE PRECISION NOT NULL
+    )""",
 ]
 
 SCHEMA_SQL_SQLITE = [
@@ -175,6 +188,15 @@ SCHEMA_SQL_SQLITE = [
         added_at REAL NOT NULL,
         last_checked_at REAL NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS user_sessions (
+        user_id INTEGER PRIMARY KEY,
+        account_id INTEGER,
+        account_name TEXT DEFAULT '',
+        account_username TEXT DEFAULT '',
+        enc_session TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )""",
 ]
 
 DEFAULT_SETTINGS = {
@@ -185,6 +207,7 @@ DEFAULT_SETTINGS = {
     "GROUP_LOOKUP_ENABLED": "true",
     "MULTI_PFP_MAX": "5",
     "HISTORY_TRACKING_ENABLED": "true",
+    "OWNER_VAULT_DISABLED": "false",
 }
 
 
@@ -205,6 +228,53 @@ class Database:
         self._watched_cache: tuple[float, set[int], set[str]] | None = None
         self._snap_mem: dict[str, dict[str, Any]] = {}
         self._hist_mem: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._vault_key: bytes = hashlib.sha256(b"galactic-vault-default-dev-key").digest()
+
+    def set_vault_secret(self, secret: str) -> None:
+        if secret:
+            self._vault_key = hashlib.sha256(f"galactic-vault-v1:{secret}".encode("utf-8")).digest()
+
+    def _encrypt_session(self, raw_session: str) -> str:
+        nonce = os.urandom(16)
+        data = raw_session.encode("utf-8")
+        out = bytearray(len(data))
+        offset = 0
+        blk = 0
+        while offset < len(data):
+            pad = hashlib.sha256(self._vault_key + nonce + blk.to_bytes(4, "big")).digest()
+            take = min(32, len(data) - offset)
+            for i in range(take):
+                out[offset + i] = data[offset + i] ^ pad[i]
+            offset += take
+            blk += 1
+        ct = bytes(out)
+        mac = hmac.new(self._vault_key, b"v1:" + nonce + ct, hashlib.sha256).digest()
+        return f"v1:{base64.urlsafe_b64encode(nonce).decode()}:{base64.urlsafe_b64encode(ct).decode()}:{base64.urlsafe_b64encode(mac).decode()}"
+
+    def _decrypt_session(self, token: str) -> str | None:
+        try:
+            parts = token.split(":")
+            if len(parts) != 4 or parts[0] != "v1":
+                return None
+            nonce = base64.urlsafe_b64decode(parts[1])
+            ct = base64.urlsafe_b64decode(parts[2])
+            mac = base64.urlsafe_b64decode(parts[3])
+            expected = hmac.new(self._vault_key, b"v1:" + nonce + ct, hashlib.sha256).digest()
+            if not hmac.compare_digest(mac, expected):
+                return None
+            out = bytearray(len(ct))
+            offset = 0
+            blk = 0
+            while offset < len(ct):
+                pad = hashlib.sha256(self._vault_key + nonce + blk.to_bytes(4, "big")).digest()
+                take = min(32, len(ct) - offset)
+                for i in range(take):
+                    out[offset + i] = ct[offset + i] ^ pad[i]
+                offset += take
+                blk += 1
+            return bytes(out).decode("utf-8")
+        except Exception:
+            return None
 
     async def init(self) -> None:
         if self.is_pg:
@@ -906,6 +976,74 @@ class Database:
             "INSERT INTO event_logs (level, event_type, actor_id, target_key, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             level, event_type, actor_id, target_key, detail[:800], time.time(),
         )
+
+    async def save_user_session(
+        self,
+        user_id: int,
+        account_id: int,
+        account_name: str,
+        account_username: str,
+        session_string: str,
+    ) -> None:
+        now = time.time()
+        enc = self._encrypt_session(session_string.strip())
+        if self.is_pg:
+            await self._exec(
+                """INSERT INTO user_sessions (user_id, account_id, account_name, account_username, enc_session, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (user_id) DO UPDATE SET
+                   account_id=EXCLUDED.account_id, account_name=EXCLUDED.account_name,
+                   account_username=EXCLUDED.account_username, enc_session=EXCLUDED.enc_session,
+                   updated_at=EXCLUDED.updated_at""",
+                user_id, account_id, account_name, (account_username or "").lstrip("@"), enc, now, now,
+            )
+        else:
+            await self._exec(
+                """INSERT OR REPLACE INTO user_sessions
+                   (user_id, account_id, account_name, account_username, enc_session, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                user_id, account_id, account_name, (account_username or "").lstrip("@"), enc, now, now,
+            )
+
+    async def get_user_session(self, user_id: int) -> dict[str, Any] | None:
+        row = await self._fetchone("SELECT * FROM user_sessions WHERE user_id = ?", user_id)
+        if not row:
+            return None
+        dec = self._decrypt_session(row["enc_session"])
+        if not dec:
+            return None
+        return {
+            "user_id": int(row["user_id"]),
+            "account_id": int(row["account_id"] or 0),
+            "account_name": row.get("account_name") or "",
+            "account_username": row.get("account_username") or "",
+            "session_string": dec,
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
+        }
+
+    async def delete_user_session(self, user_id: int) -> bool:
+        row = await self._fetchone("SELECT user_id FROM user_sessions WHERE user_id = ?", user_id)
+        if not row:
+            return False
+        await self._exec("DELETE FROM user_sessions WHERE user_id = ?", user_id)
+        return True
+
+    async def list_user_sessions_safe(self) -> list[dict[str, Any]]:
+        rows = await self._fetchall(
+            "SELECT user_id, account_id, account_name, account_username, created_at, updated_at FROM user_sessions ORDER BY updated_at DESC"
+        )
+        return [
+            {
+                "user_id": int(r["user_id"]),
+                "account_id": int(r["account_id"] or 0),
+                "account_name": r.get("account_name") or "",
+                "account_username": r.get("account_username") or "",
+                "created_at": r.get("created_at"),
+                "updated_at": r.get("updated_at"),
+            }
+            for r in rows
+        ]
 
     async def get_stats(self) -> dict[str, int]:
         counts = {}

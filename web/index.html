@@ -320,36 +320,54 @@
       </div>
     </div>
 
-    <!-- TAB 5: OWNER WHAT-I-OWN EMPIRE VAULT -->
+    <!-- TAB 5: EMPIRE & STRING VAULT -->
     <div class="section" id="tab-empire">
-      <div class="kpi-grid" style="grid-template-columns:repeat(4,1fr);">
-        <div class="kpi"><div class="kpi-v" id="ePub">0</div><div class="kpi-l">🌐 Pub Own</div></div>
-        <div class="kpi"><div class="kpi-v" id="ePriv">0</div><div class="kpi-l">🔒 Priv Own</div></div>
-        <div class="kpi"><div class="kpi-v" id="eInact" style="color:var(--amber);">0</div><div class="kpi-l">🗃️ Inactive</div></div>
-        <div class="kpi"><div class="kpi-v" id="eLeft" style="color:var(--red);">0</div><div class="kpi-l">👻 Left Own</div></div>
-      </div>
-      <div class="card">
+      <div class="card" id="vaultCard">
         <div class="card-h">
-          <span>👑 What I Own &amp; Left Channels</span>
-          <span class="chip-row" style="margin:0;">
-            <button class="btn ghost sm" onclick="loadEmpire(true)">🔄 Rescan</button>
-            <button class="btn red sm" onclick="runTakeoutLeft()">👻 Takeout Left</button>
-          </span>
+          <span>🔑 String Session &amp; Vault</span>
+          <span class="badge" id="vaultStatusBadge">Checking…</span>
         </div>
-        <div class="search-row" style="margin-bottom:8px;">
-          <input class="input" id="empireSearch" placeholder="Search title, @username, -100chat_id…" oninput="renderEmpire()" />
+        <div id="vaultControlBox"></div>
+        <div id="generatedStringWrap" style="display:none; margin-top:10px; padding:10px; border-radius:10px; background:rgba(15,23,42,0.85); border:1px solid var(--accent);">
+          <div style="font-size:12px; font-weight:700; color:var(--accent); margin-bottom:4px;">✅ Generated String Session (Copy &amp; Keep Private!)</div>
+          <div id="generatedStringOut" class="mono" style="font-size:11px; word-break:break-all; color:var(--text);"></div>
+          <div class="chip-row" style="margin-top:8px;">
+            <button class="btn green sm" onclick="copyGeneratedString()">📋 Copy String</button>
+            <button class="btn ghost sm" onclick="document.getElementById('generatedStringWrap').style.display='none'">Hide</button>
+          </div>
         </div>
-        <div class="chip-row" id="empireFilters" style="margin-bottom:10px;">
-          <button class="btn sm" data-ef="all" onclick="setEmpireFilter('all', this)">All</button>
-          <button class="btn ghost sm" data-ef="left" onclick="setEmpireFilter('left', this)">👻 Left</button>
-          <button class="btn ghost sm" data-ef="inact" onclick="setEmpireFilter('inact', this)">🗃️ Inactive</button>
-          <button class="btn ghost sm" data-ef="pub" onclick="setEmpireFilter('pub', this)">🌐 Public</button>
-          <button class="btn ghost sm" data-ef="priv" onclick="setEmpireFilter('priv', this)">🔒 Private</button>
-          <button class="btn ghost sm" data-ef="admin" onclick="setEmpireFilter('admin', this)">🛡️ Admined</button>
-          <button class="btn ghost sm" onclick="exportEmpire('csv')">CSV</button>
-          <button class="btn ghost sm" onclick="exportEmpire('json')">JSON</button>
+      </div>
+
+      <div id="empireVaultContent" style="display:none;">
+        <div class="kpi-grid" style="grid-template-columns:repeat(4,1fr);">
+          <div class="kpi"><div class="kpi-v" id="ePub">0</div><div class="kpi-l">🌐 Pub Own</div></div>
+          <div class="kpi"><div class="kpi-v" id="ePriv">0</div><div class="kpi-l">🔒 Priv Own</div></div>
+          <div class="kpi"><div class="kpi-v" id="eInact" style="color:var(--amber);">0</div><div class="kpi-l">🗃️ Inactive</div></div>
+          <div class="kpi"><div class="kpi-v" id="eLeft" style="color:var(--red);">0</div><div class="kpi-l">👻 Left Own</div></div>
         </div>
-        <div id="empireList"><span style="font-size:12px; color:var(--muted);">Loading your Telegram channels &amp; groups…</span></div>
+        <div class="card">
+          <div class="card-h">
+            <span>👑 What I Own &amp; Left Channels</span>
+            <span class="chip-row" style="margin:0;">
+              <button class="btn ghost sm" onclick="loadEmpire(true)">🔄 Rescan</button>
+              <button class="btn red sm" onclick="runTakeoutLeft()">👻 Takeout Left</button>
+            </span>
+          </div>
+          <div class="search-row" style="margin-bottom:8px;">
+            <input class="input" id="empireSearch" placeholder="Search title, @username, -100chat_id…" oninput="renderEmpire()" />
+          </div>
+          <div class="chip-row" id="empireFilters" style="margin-bottom:10px;">
+            <button class="btn sm" data-ef="all" onclick="setEmpireFilter('all', this)">All</button>
+            <button class="btn ghost sm" data-ef="left" onclick="setEmpireFilter('left', this)">👻 Left</button>
+            <button class="btn ghost sm" data-ef="inact" onclick="setEmpireFilter('inact', this)">🗃️ Inactive</button>
+            <button class="btn ghost sm" data-ef="pub" onclick="setEmpireFilter('pub', this)">🌐 Public</button>
+            <button class="btn ghost sm" data-ef="priv" onclick="setEmpireFilter('priv', this)">🔒 Private</button>
+            <button class="btn ghost sm" data-ef="admin" onclick="setEmpireFilter('admin', this)">🛡️ Admined</button>
+            <button class="btn ghost sm" data-ef="csv" onclick="exportEmpire('csv')">CSV</button>
+            <button class="btn ghost sm" data-ef="json" onclick="exportEmpire('json')">JSON</button>
+          </div>
+          <div id="empireList"><span style="font-size:12px; color:var(--muted);">Loading your Telegram channels &amp; groups…</span></div>
+        </div>
       </div>
     </div>
 
@@ -392,6 +410,11 @@
           <button class="btn green sm" onclick="setBan(false)">Unban</button>
         </div>
       </div>
+
+      <div class="card" id="ownerVaultsCard" style="display:none;">
+        <div class="card-h"><span>🔐 Bot String Vaults &amp; Owner Control</span><button class="btn ghost sm" onclick="loadOwnerVaults()">🔄</button></div>
+        <div id="ownerVaultsBox"></div>
+      </div>
     </div>
   </div>
 
@@ -399,7 +422,7 @@
     <button class="tab-btn active" data-tab="inspect" onclick="switchTab('inspect')"><span class="ico">🔍</span><span>Inspect</span></button>
     <button class="tab-btn" data-tab="compare" onclick="switchTab('compare')"><span class="ico">⚖️</span><span>Compare</span></button>
     <button class="tab-btn" data-tab="tools" onclick="switchTab('tools')"><span class="ico">📖</span><span>Guide</span></button>
-    <button class="tab-btn" id="empireTabBtn" data-tab="empire" style="display:none;" onclick="switchTab('empire')"><span class="ico">🏰</span><span>Empire</span></button>
+    <button class="tab-btn" id="empireTabBtn" data-tab="empire" onclick="switchTab('empire')"><span class="ico">🏰</span><span>Empire</span></button>
     <button class="tab-btn" id="adminTabBtn" data-tab="admin" style="display:none;" onclick="switchTab('admin')"><span class="ico">👑</span><span>Studio</span></button>
   </nav>
 
@@ -450,7 +473,10 @@
       document.getElementById("tab-" + name)?.classList.add("active");
       document.querySelector(`.tab-btn[data-tab="${name}"]`)?.classList.add("active");
       if (name === "admin") loadAdminOverview();
-      if (name === "empire") loadEmpire(false);
+      if (name === "empire") {
+        loadVaultStatus();
+        if (ME?.can_use_empire) loadEmpire(false);
+      }
     }
 
     function quickLookup(q) {
@@ -722,6 +748,7 @@
 
         renderHidden(d.hidden_contacts || []);
         loadSnapshots();
+        if (ME?.is_owner) loadOwnerVaults();
       } catch (e) { toast(e.message); }
     }
 
@@ -783,6 +810,203 @@
 
     let EMPIRE_DATA = null;
     let EMPIRE_FILTER = "all";
+    let LAST_GEN_STRING = "";
+    let VAULT_STEP = "phone";
+
+    function copyGeneratedString() {
+      if (LAST_GEN_STRING) copyVal(LAST_GEN_STRING);
+    }
+
+    async function loadVaultStatus() {
+      try {
+        const st = await api("/api/vault/status");
+        const box = document.getElementById("vaultControlBox");
+        const bdg = document.getElementById("vaultStatusBadge");
+        const empWrap = document.getElementById("empireVaultContent");
+        if (!box) return;
+        const canScan = Boolean(st.owner_primary_active || st.has_user_vault);
+        if (ME) ME.can_use_empire = canScan;
+        if (empWrap) empWrap.style.display = canScan ? "block" : "none";
+
+        let html = "";
+        if (st.has_user_vault && st.vault) {
+          bdg.textContent = "🟢 Connected";
+          bdg.className = "badge green";
+          html += `
+            <div style="font-size:12px; color:var(--muted); margin-bottom:8px;">
+              Linked Personal Vault: <b style="color:var(--text);">${esc(st.vault.account_name)}</b>
+              ${st.vault.account_username ? `(@${esc(st.vault.account_username)})` : ""} · <span class="mono">${esc(st.vault.account_id)}</span>
+            </div>
+            <div class="chip-row">
+              <button class="btn ghost sm" onclick="removeMyVault(false)">🗑️ Remove from Bot</button>
+              <button class="btn red sm" onclick="removeMyVault(true)">💥 Log Out &amp; Delete Completely</button>
+            </div>
+          `;
+        } else {
+          bdg.textContent = st.owner_primary_active ? "👑 Owner Active" : "⚪ Explorer";
+          bdg.className = st.owner_primary_active ? "badge green" : "badge";
+          html += `<div style="font-size:12px; color:var(--muted); margin-bottom:8px;">Generate a Pyrogram String Session (Phone + OTP) or paste an existing string to unlock <b>👻 Left Owned</b>, <b>Takeout Scan</b> &amp; <b>Rejoin</b> for this account.</div>`;
+        }
+
+        html += `
+          <div style="margin-top:8px; padding-top:8px; border-top:1px solid var(--border);">
+            <div style="font-size:12px; font-weight:700; margin-bottom:6px;">⚡ Generate New String Session</div>
+            ${VAULT_STEP === "phone" ? `
+              <div class="search-row">
+                <input class="input mono" id="vPhoneInp" placeholder="+919876543210" />
+                <button class="btn sm" onclick="vaultSendCode()">📤 Send OTP</button>
+              </div>` : ""}
+            ${VAULT_STEP === "code" ? `
+              <div class="search-row">
+                <input class="input mono" id="vCodeInp" placeholder="5-digit Telegram OTP code" />
+                <button class="btn green sm" onclick="vaultVerifyCode()">✅ Verify</button>
+                <button class="btn ghost sm" onclick="VAULT_STEP='phone'; loadVaultStatus();">Reset</button>
+              </div>` : ""}
+            ${VAULT_STEP === "2fa" ? `
+              <div class="search-row">
+                <input class="input" id="v2faInp" type="password" placeholder="Telegram 2FA Cloud Password" />
+                <button class="btn green sm" onclick="vaultVerify2FA()">🔓 Unlock</button>
+                <button class="btn ghost sm" onclick="VAULT_STEP='phone'; loadVaultStatus();">Reset</button>
+              </div>` : ""}
+            <div style="font-size:12px; font-weight:700; margin:10px 0 6px;">📋 Or Link Existing Pyrogram String</div>
+            <div class="search-row">
+              <input class="input mono" id="vPasteInp" type="password" placeholder="Paste Pyrogram session string…" />
+              <button class="btn ghost sm" onclick="vaultLinkExisting()">🔗 Link</button>
+            </div>
+          </div>
+        `;
+        box.innerHTML = html;
+        if (canScan && !EMPIRE_DATA) loadEmpire(false);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function vaultSendCode() {
+      const phone = document.getElementById("vPhoneInp")?.value.trim();
+      if (!phone) return toast("Enter phone with +country code");
+      try {
+        const r = await api("/api/vault/login/start", { method: "POST", body: JSON.stringify({ phone }) });
+        if (!r.ok) return toast(r.error || "Failed to send code");
+        VAULT_STEP = "code";
+        toast("📩 OTP sent to Telegram 777000 chat!");
+        loadVaultStatus();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function vaultVerifyCode() {
+      const code = document.getElementById("vCodeInp")?.value.trim();
+      if (!code) return toast("Enter OTP code");
+      try {
+        const r = await api("/api/vault/login/verify", { method: "POST", body: JSON.stringify({ code }) });
+        if (r.need_2fa) {
+          VAULT_STEP = "2fa";
+          toast("🔐 2FA password required");
+          return loadVaultStatus();
+        }
+        if (!r.ok) return toast(r.error || "Verification failed");
+        VAULT_STEP = "phone";
+        LAST_GEN_STRING = r.session_string || "";
+        document.getElementById("generatedStringOut").textContent = LAST_GEN_STRING;
+        document.getElementById("generatedStringWrap").style.display = "block";
+        EMPIRE_DATA = null;
+        toast("✅ String generated & vault connected!");
+        await loadVaultStatus();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function vaultVerify2FA() {
+      const password = document.getElementById("v2faInp")?.value || "";
+      if (!password) return toast("Enter 2FA password");
+      try {
+        const r = await api("/api/vault/login/2fa", { method: "POST", body: JSON.stringify({ password }) });
+        if (!r.ok) return toast(r.error || "Invalid password");
+        VAULT_STEP = "phone";
+        LAST_GEN_STRING = r.session_string || "";
+        document.getElementById("generatedStringOut").textContent = LAST_GEN_STRING;
+        document.getElementById("generatedStringWrap").style.display = "block";
+        EMPIRE_DATA = null;
+        toast("✅ String generated & vault connected!");
+        await loadVaultStatus();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function vaultLinkExisting() {
+      const session_string = document.getElementById("vPasteInp")?.value.trim();
+      if (!session_string) return toast("Paste a Pyrogram session string");
+      try {
+        const r = await api("/api/vault/link", { method: "POST", body: JSON.stringify({ session_string }) });
+        if (!r.ok) return toast(r.error || "Invalid string");
+        EMPIRE_DATA = null;
+        toast("🔐 Linked vault for " + (r.account?.full_name || "account"));
+        await loadVaultStatus();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function removeMyVault(revokeTg) {
+      if (revokeTg && !confirm("Log out this session on Telegram Devices and delete it from bot?")) return;
+      try {
+        const r = await api("/api/vault/delete", { method: "POST", body: JSON.stringify({ revoke_telegram: revokeTg }) });
+        EMPIRE_DATA = null;
+        document.getElementById("generatedStringWrap").style.display = "none";
+        LAST_GEN_STRING = "";
+        toast(r.logged_out_telegram ? "💥 Session logged out & deleted!" : "🗑️ String removed from bot!");
+        await loadVaultStatus();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function loadOwnerVaults() {
+      const card = document.getElementById("ownerVaultsCard");
+      const box = document.getElementById("ownerVaultsBox");
+      if (!card || !box) return;
+      card.style.display = "block";
+      try {
+        const r = await api("/api/owner/vaults");
+        const dis = Boolean(r.owner_disabled);
+        let html = `
+          <div class="set-row">
+            <div><div class="set-lbl">👑 Owner Primary String</div><div class="set-sub">${dis ? "🔴 Left / Disabled by Owner" : (r.owner_has_env_string ? "🟢 Connected" : "⚪ Not Configured")}</div></div>
+            <div class="chip-row" style="margin:0;">
+              ${dis
+                ? `<button class="btn green sm" onclick="ownerLeaveAction('enable')">🔄 Re-Enable</button>`
+                : `<button class="btn ghost sm" onclick="ownerLeaveAction('disable')">🛑 Leave Bot</button><button class="btn red sm" onclick="ownerLeaveAction('logout')">💥 LogOut</button>`}
+            </div>
+          </div>
+        `;
+        const list = r.vaults || [];
+        if (list.length) {
+          html += list.map(v => `
+            <div class="set-row">
+              <div><div class="set-lbl">👤 ${esc(v.account_name || "User")} ${v.account_username ? "(@" + esc(v.account_username) + ")" : ""}</div><div class="set-sub mono">Owner UID: ${esc(v.user_id)} · Acc: ${esc(v.account_id)}</div></div>
+              <div class="chip-row" style="margin:0;">
+                <button class="btn ghost sm" onclick="ownerKickVault(${v.user_id}, false)">🗑️ Delete</button>
+                <button class="btn red sm" onclick="ownerKickVault(${v.user_id}, true)">💥 LogOut</button>
+              </div>
+            </div>
+          `).join("");
+        } else {
+          html += `<div style="font-size:12px; color:var(--muted); margin-top:6px;">No external users have linked String Sessions yet.</div>`;
+        }
+        box.innerHTML = html;
+      } catch (e) { box.innerHTML = `<div style="color:var(--red); font-size:12px;">${esc(e.message)}</div>`; }
+    }
+
+    async function ownerKickVault(uid, revokeTg) {
+      try {
+        await api("/api/owner/vaults/kick", { method: "POST", body: JSON.stringify({ target_user_id: uid, revoke_telegram: revokeTg }) });
+        toast("Removed vault for user " + uid);
+        loadOwnerVaults();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function ownerLeaveAction(action) {
+      if (action === "logout" && !confirm("Log out the Owner Bot Session on Telegram Devices too?")) return;
+      try {
+        const r = await api("/api/owner/vaults/owner-leave", { method: "POST", body: JSON.stringify({ action }) });
+        EMPIRE_DATA = null;
+        toast(r.owner_disabled ? "🛑 Owner string disconnected from bot!" : "🟢 Owner string re-enabled!");
+        loadOwnerVaults();
+        loadVaultStatus();
+      } catch (e) { toast(e.message); }
+    }
 
     async function loadEmpire(refresh = false) {
       try {
@@ -902,15 +1126,15 @@
         document.getElementById("hdrBadge").textContent = ME.is_owner ? "👑 Owner" : (ME.is_admin ? "🛡️ Admin" : "🌌 Explorer");
         document.getElementById("engineBadge").textContent = ME.mtproto_enabled ? "Bot API 10.5 + MTProto" : "Bot API 10.5";
         if (ME.is_admin) document.getElementById("adminTabBtn").style.display = "flex";
-        if (ME.is_owner) {
-          document.getElementById("empireTabBtn").style.display = "flex";
-          // Silent background preload of Owner's Empire Vault so tab switch is instant
+        loadVaultStatus();
+        if (ME.can_use_empire) {
+          // Silent background preload of Vault so tab switch is instant
           setTimeout(() => { if (!EMPIRE_DATA) loadEmpire(false); }, 350);
         }
 
         const qs = new URLSearchParams(location.search);
         if (qs.get("tab") === "admin" && ME.is_admin) switchTab("admin");
-        else if (qs.get("tab") === "empire" && ME.is_owner) switchTab("empire");
+        else if (qs.get("tab") === "empire") switchTab("empire");
         else if (qs.get("q")) {
           document.getElementById("lookupInput").value = qs.get("q");
           runLookup();

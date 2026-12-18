@@ -192,11 +192,12 @@ def build_ownership_picker_keyboard(public_url: str = "", is_owner: bool = False
         [
             {"text": "👻 Left Owned Vault", "style": "danger"},
             {"text": "👑 What I Own", "style": "success"},
+            {"text": "🔑 String Session", "style": "primary"},
             {"text": "🔙 Main Peer Picker"},
         ],
     ]
-    if public_url and is_owner:
-        rows[-1].insert(2, {"text": "🏰 Empire Vault", "style": "primary", "web_app": {"url": f"{public_url}?tab=empire"}})
+    if public_url:
+        rows[-1].insert(3, {"text": "🏰 Empire App" if is_owner else "🔑 Studio String", "style": "primary", "web_app": {"url": f"{public_url}?tab=empire"}})
     return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
 
 
@@ -897,6 +898,7 @@ def render_ownership_rich_html(
     per_page: int = 6,
     bot_username: str = "GalacticIntel_bot",
     public_url: str = "",
+    has_user_vault: bool = False,
 ) -> tuple[str, str, dict[str, Any]]:
     s = own_data.get("summary") or {}
     buckets = {
@@ -1040,5 +1042,85 @@ def render_ownership_rich_html(
     if public_url:
         act_row.append({"text": "🏰 Empire App", "web_app": {"url": f"{public_url}?tab=empire"}, "style": "primary"})
     kb_rows.append(act_row)
+    if has_user_vault:
+        kb_rows.append([
+            {"text": "🗑️ Remove String", "callback_data": "vaultdel:soft"},
+            {"text": "💥 Log Out & Delete String", "callback_data": "vaultdel:hard", "style": "danger"},
+        ])
 
     return rich, fallback, {"inline_keyboard": kb_rows}
+
+
+def render_vault_manager_rich_html(
+    uid: int,
+    user_vault: dict[str, Any] | None = None,
+    is_owner: bool = False,
+    owner_disabled: bool = False,
+    all_vaults: list[dict[str, Any]] | None = None,
+    public_url: str = "",
+    bot_username: str = "GalacticIntel_bot",
+) -> tuple[str, str, dict[str, Any]]:
+    rows: list[str] = []
+    kb_rows: list[list[dict[str, Any]]] = []
+
+    if public_url:
+        kb_rows.append([{"text": "🔑 Generate / Manage String (Studio)", "web_app": {"url": f"{public_url}?tab=empire"}, "style": "primary"}])
+
+    if user_vault:
+        un_s = f"@{_esc(user_vault['account_username'])}" if user_vault.get("account_username") else "<i>No username</i>"
+        rows.extend([
+            _tr("🔐 Personal Vault", "🟢 Connected (Encrypted)"),
+            _tr("👤 Account", f"<b>{_esc(user_vault.get('account_name') or 'User')}</b> ({un_s})"),
+            _tr("🪪 Account ID", f"<code>{user_vault.get('account_id')}</code>"),
+            _tr("🕒 Connected", f"<code>{_short_ts(user_vault.get('created_at'))}</code>"),
+        ])
+        kb_rows.append([
+            {"text": "👑 Scan What I Own", "callback_data": "wo:all:0", "style": "success"},
+            {"text": "👻 Left Owned", "callback_data": "wo:left:0", "style": "primary"},
+        ])
+        kb_rows.append([
+            {"text": "🗑️ Remove String (Unlink)", "callback_data": "vaultdel:soft"},
+            {"text": "💥 Log Out & Delete", "callback_data": "vaultdel:hard", "style": "danger"},
+        ])
+    else:
+        rows.extend([
+            _tr("🔐 Personal Vault", "⚪ Not Linked"),
+            _tr("📱 Generate String", "Tap <b>Generate / Manage String</b> above (Phone + OTP inside secure WebApp)"),
+            _tr("📋 Link Existing", "Or run <code>/link &lt;pyrogram_string&gt;</code> (your message auto-deletes!)"),
+            _tr("🗑️ Full Removal", "Unlink or permanently log out anytime in 1 tap"),
+        ])
+
+    owner_tbl = ""
+    if is_owner:
+        st_lbl = "🔴 Left / Disabled by Owner" if owner_disabled else "🟢 Active Primary Bot Vault"
+        v_list = all_vaults or []
+        own_rows = [_tr("👑 Owner Primary String", st_lbl), _tr("👥 Linked User Vaults", f"<code>{len(v_list)}</code> accounts")]
+        for idx, v in enumerate(v_list[:8], 1):
+            vu = f"@{_esc(v['account_username'])}" if v.get("account_username") else f"ID {v.get('account_id')}"
+            own_rows.append(_tr(f"#{idx} User {v['user_id']}", f"<b>{_esc(v.get('account_name') or 'User')}</b> ({vu})"))
+            kb_rows.append([
+                {"text": f"🗑️ Delete User #{idx} String", "callback_data": f"vaultkick:{v['user_id']}"[:64]},
+                {"text": f"💥 LogOut #{idx}", "callback_data": f"vaultnuke:{v['user_id']}"[:64], "style": "danger"},
+            ])
+        owner_tbl = f"<table bordered striped compact><caption>👑 Owner Bot String Controls</caption><tr><th>Control</th><th>Status</th></tr>{''.join(own_rows)}</table>"
+        if owner_disabled:
+            kb_rows.append([{"text": "🔄 Re-Enable Owner Bot String", "callback_data": "vaultown:enable", "style": "success"}])
+        else:
+            kb_rows.append([
+                {"text": "🛑 Leave / Disable Owner String", "callback_data": "vaultown:disable"},
+                {"text": "💥 Log Out Owner String", "callback_data": "vaultown:logout", "style": "danger"},
+            ])
+
+    rich = (
+        f"<h3>🔑 String Session &amp; Vault Manager</h3>"
+        f"<p>Generate a Pyrogram String Session safely or connect an existing string to unlock <b>👻 Left Owned</b>, <b>Takeout Scan</b> &amp; <b>Rejoin</b> for your account (<code>{uid}</code>).</p>"
+        f"<table bordered striped compact><caption>🔐 Your Vault Status</caption><tr><th>Setting</th><th>State</th></tr>{''.join(rows)}</table>"
+        f"{owner_tbl}"
+        f"<footer>🌌 @{_esc(bot_username)} · Encrypted String Vault</footer>"
+    )
+    fb = (
+        f"🔑 <b>String Session &amp; Vault Manager</b>\n"
+        f"Status: {'🟢 Connected' if user_vault else '⚪ Not Connected'}\n"
+        f"Use <b>Studio</b> WebApp to generate/connect a string, or <code>/link &lt;string&gt;</code> / <code>/disconnect_vault</code>."
+    )
+    return rich, fb, {"inline_keyboard": kb_rows}

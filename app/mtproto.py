@@ -241,6 +241,9 @@ class MtprotoBridge:
         self._left_cache_loaded: bool = False
         self._raw_handler_attached: bool = False
         self._obs_sem = asyncio.Semaphore(2)
+        self.owner_disabled: bool = False
+        self._pending_auth: dict[int, dict[str, Any]] = {}
+        self._user_vaults: dict[int, dict[str, Any]] = {}
 
     def set_observation_callbacks(self, on_peer_obs: Any = None, on_batch_obs: Any = None) -> None:
         self._on_peer_obs = on_peer_obs
@@ -332,7 +335,7 @@ class MtprotoBridge:
             pass
 
     async def _ensure_client(self) -> Client | None:
-        if not self.enabled:
+        if not self.enabled or self.owner_disabled:
             return None
         async with self._lock:
             if self._client is not None and self._client.is_connected:
@@ -1258,7 +1261,16 @@ class MtprotoBridge:
                 out.append(label)
         return out or ["Admin"]
 
-    def _serialize_owned_chat(self, c: Any, status: str, is_creator: bool, rights_obj: Any = None, source_tag: str = "Dialogs") -> dict[str, Any]:
+    def _serialize_owned_chat(
+        self,
+        c: Any,
+        status: str,
+        is_creator: bool,
+        rights_obj: Any = None,
+        source_tag: str = "Dialogs",
+        hashes_map: dict[int, int] | None = None,
+    ) -> dict[str, Any]:
+        hmap = self._channel_hashes if hashes_map is None else hashes_map
         is_channel_obj = bool(getattr(c, "broadcast", False) or getattr(c, "megagroup", False) or getattr(c, "access_hash", None))
         if hasattr(c, "type") and not hasattr(c, "access_hash"):
             # Pyrogram high-level Chat fallback
@@ -1274,7 +1286,7 @@ class MtprotoBridge:
             raw_id = int(c.id)
             chat_id = int(f"-100{raw_id}") if is_channel_obj else -abs(raw_id)
             if getattr(c, "access_hash", None):
-                self._channel_hashes[raw_id] = int(c.access_hash)
+                hmap[raw_id] = int(c.access_hash)
             if getattr(c, "broadcast", False):
                 ctype = "channel"
             elif getattr(c, "forum", False):
@@ -1329,9 +1341,17 @@ class MtprotoBridge:
             return True
         return False
 
-    async def _probe_channels_chunk(self, client: Client, chunk: list[tuple[int, int]]) -> None:
+    async def _probe_channels_chunk(
+        self,
+        client: Client,
+        chunk: list[tuple[int, int]],
+        dead_ids: set[int] | None = None,
+        verified_chats: dict[int, tuple[float, Any]] | None = None,
+    ) -> None:
         if not chunk:
             return
+        d_ids = self._dead_chat_ids if dead_ids is None else dead_ids
+        v_chats = self._verified_chats_cache if verified_chats is None else verified_chats
         try:
             res = await client.invoke(
                 raw.functions.channels.GetChannels(
@@ -1343,46 +1363,59 @@ class MtprotoBridge:
             for rid, _ in chunk:
                 ch_obj = by_id.get(rid)
                 if self._is_dead_raw_chat(ch_obj):
-                    self._dead_chat_ids.add(rid)
+                    d_ids.add(rid)
                 else:
-                    self._verified_chats_cache[rid] = (now_ts, ch_obj)
+                    v_chats[rid] = (now_ts, ch_obj)
         except Exception as e:
             if len(chunk) > 1:
                 mid = len(chunk) // 2
-                await self._probe_channels_chunk(client, chunk[:mid])
-                await self._probe_channels_chunk(client, chunk[mid:])
+                await self._probe_channels_chunk(client, chunk[:mid], d_ids, v_chats)
+                await self._probe_channels_chunk(client, chunk[mid:], d_ids, v_chats)
             else:
                 rid = chunk[0][0]
                 err = str(e).upper()
                 if any(tok in err for tok in ("CHANNEL_INVALID", "CHANNEL_PRIVATE", "CHAT_INVALID", "PEER_ID_INVALID", "CHANNEL_BANNED")):
-                    self._dead_chat_ids.add(rid)
+                    d_ids.add(rid)
 
-    async def _verify_and_hydrate_chats(self, client: Client, merged: dict[int, dict[str, Any]], active_chat_ids: set[int]) -> list[dict[str, Any]]:
+    async def _verify_and_hydrate_chats(
+        self,
+        client: Client,
+        merged: dict[int, dict[str, Any]],
+        active_chat_ids: set[int],
+        hashes_map: dict[int, int] | None = None,
+        dead_ids: set[int] | None = None,
+        verified_chats: dict[int, tuple[float, Any]] | None = None,
+        verified_full: dict[int, tuple[float, int, int]] | None = None,
+    ) -> list[dict[str, Any]]:
         now_ts = time.time()
+        hmap = self._channel_hashes if hashes_map is None else hashes_map
+        d_ids = self._dead_chat_ids if dead_ids is None else dead_ids
+        v_chats = self._verified_chats_cache if verified_chats is None else verified_chats
+        v_full = self._verified_full_cache if verified_full is None else verified_full
         to_probe_channels: list[tuple[int, int]] = []
         to_probe_groups: list[int] = []
 
         for cid, entry in list(merged.items()):
             rid = int(entry["raw_id"])
-            if rid in self._dead_chat_ids:
+            if rid in d_ids:
                 merged.pop(cid, None)
                 continue
             if cid in active_chat_ids:
                 continue
-            hit = self._verified_chats_cache.get(rid)
+            hit = v_chats.get(rid)
             if hit and (now_ts - hit[0]) < 300.0:
                 continue
             if entry["kind"] == "group":
                 to_probe_groups.append(rid)
             else:
-                ah = self._channel_hashes.get(rid)
+                ah = hmap.get(rid)
                 if ah is not None:
                     to_probe_channels.append((rid, ah))
 
         # Batch verify channels/supergroups (40 per batch) & legacy basic groups
         tasks = []
         for i in range(0, len(to_probe_channels), 40):
-            tasks.append(self._probe_channels_chunk(client, to_probe_channels[i : i + 40]))
+            tasks.append(self._probe_channels_chunk(client, to_probe_channels[i : i + 40], d_ids, v_chats))
         if to_probe_groups:
             async def _probe_groups(gids: list[int]) -> None:
                 try:
@@ -1392,9 +1425,9 @@ class MtprotoBridge:
                     for gid in gids:
                         cobj = by_id.get(gid)
                         if self._is_dead_raw_chat(cobj):
-                            self._dead_chat_ids.add(gid)
+                            d_ids.add(gid)
                         else:
-                            self._verified_chats_cache[gid] = (ts_now, cobj)
+                            v_chats[gid] = (ts_now, cobj)
                 except Exception:
                     pass
             tasks.append(_probe_groups(to_probe_groups[:60]))
@@ -1406,13 +1439,13 @@ class MtprotoBridge:
         left_probe_targets: list[tuple[int, int]] = []
         for entry in merged.values():
             rid = int(entry["raw_id"])
-            if rid in self._dead_chat_ids or entry["chat_id"] in active_chat_ids:
+            if rid in d_ids or entry["chat_id"] in active_chat_ids:
                 continue
-            cobj = (self._verified_chats_cache.get(rid) or (0, None))[1]
+            cobj = (v_chats.get(rid) or (0, None))[1]
             is_left_live = entry["status"] == "left" or (cobj is not None and bool(getattr(cobj, "left", False)))
-            fhit = self._verified_full_cache.get(rid)
+            fhit = v_full.get(rid)
             if is_left_live and entry["kind"] != "group" and not (fhit and (now_ts - fhit[0]) < 300.0):
-                ah = self._channel_hashes.get(rid)
+                ah = hmap.get(rid)
                 if ah is not None:
                     left_probe_targets.append((rid, ah))
 
@@ -1429,29 +1462,29 @@ class MtprotoBridge:
                         ch = (getattr(full, "chats", None) or [None])[0]
                         fc = getattr(full, "full_chat", None)
                         if self._is_dead_raw_chat(ch):
-                            self._dead_chat_ids.add(rid)
+                            d_ids.add(rid)
                             return
                         mc = int(getattr(fc, "participants_count", 0) or getattr(ch, "participants_count", 0) or 0)
                         ac = int(getattr(fc, "admins_count", 0) or 0)
-                        self._verified_chats_cache[rid] = (time.time(), ch)
-                        self._verified_full_cache[rid] = (time.time(), mc, ac)
+                        v_chats[rid] = (time.time(), ch)
+                        v_full[rid] = (time.time(), mc, ac)
                     except Exception as e:
                         err = str(e).upper()
                         if any(tok in err for tok in ("CHANNEL_INVALID", "CHANNEL_PRIVATE", "CHAT_INVALID", "PEER_ID_INVALID", "CHANNEL_BANNED")):
-                            self._dead_chat_ids.add(rid)
+                            d_ids.add(rid)
             await asyncio.gather(*(_probe_left_full(rid, ah) for rid, ah in left_probe_targets[:45]), return_exceptions=True)
 
         # Hydrate live title, username, member counts, and strip non-existent / 0-member empty left shells
         out: list[dict[str, Any]] = []
         for entry in merged.values():
             rid = int(entry["raw_id"])
-            if rid in self._dead_chat_ids:
+            if rid in d_ids:
                 continue
-            hit = self._verified_chats_cache.get(rid)
+            hit = v_chats.get(rid)
             if hit:
                 c = hit[1]
                 if self._is_dead_raw_chat(c):
-                    self._dead_chat_ids.add(rid)
+                    d_ids.add(rid)
                     continue
                 if getattr(c, "title", None):
                     entry["title"] = c.title
@@ -1469,14 +1502,14 @@ class MtprotoBridge:
                         entry["status"] = "left"
                         entry["is_left"] = True
                         entry["is_inactive"] = False
-            fhit = self._verified_full_cache.get(rid)
+            fhit = v_full.get(rid)
             if fhit:
                 _, fmc, fac = fhit
                 if fmc > entry.get("members_count", 0):
                     entry["members_count"] = fmc
                 # Drop empty ghost/deleted 0-member left channels that no longer exist for anyone
                 if entry["status"] == "left" and fmc == 0 and fac == 0:
-                    self._dead_chat_ids.add(rid)
+                    d_ids.add(rid)
                     continue
             out.append(entry)
         return out
@@ -1532,25 +1565,29 @@ class MtprotoBridge:
         except Exception:
             pass
 
-    async def scan_ownership(self, force: bool = False) -> dict[str, Any]:
-        """Deep audit of Public Owned, Private Owned, Inactive Owned, Left Owned, and Admined Chats."""
-        now = time.time()
-        if not force and self._own_cache and (now - self._own_cache[0]) < 120.0:
-            return self._own_cache[1]
+    def _get_user_vault_state(self, user_id: int) -> dict[str, Any]:
+        st = self._user_vaults.get(user_id)
+        if not st:
+            st = {
+                "own_cache": None,
+                "channel_hashes": {},
+                "takeout_left_raw": [],
+                "dead_chat_ids": set(),
+                "verified_chats": {},
+                "verified_full": {},
+            }
+            self._user_vaults[user_id] = st
+        return st
 
-        client = await self._ensure_client()
-        if not client:
-            return {"ok": False, "error": "MTProto bridge is disabled."}
-
-        if not self._left_cache_loaded and not self._takeout_left_raw and self._on_load_left_cache:
-            self._left_cache_loaded = True
-            try:
-                saved_rows = await self._on_load_left_cache()
-                if saved_rows:
-                    self._takeout_left_raw = [self._deserialize_takeout_stub(r) for r in saved_rows if r.get("id")]
-            except Exception:
-                pass
-
+    async def _scan_ownership_core(
+        self,
+        client: Client,
+        hashes_map: dict[int, int],
+        dead_ids: set[int],
+        verified_chats: dict[int, tuple[float, Any]],
+        verified_full: dict[int, tuple[float, int, int]],
+        takeout_raw: list[Any],
+    ) -> dict[str, Any]:
         t0 = time.perf_counter()
 
         async def _load_dialogs():
@@ -1584,7 +1621,6 @@ class MtprotoBridge:
                 existing["rights"] = ["👑 Full Creator"]
             elif not existing["rights"] and entry["rights"]:
                 existing["rights"] = entry["rights"]
-            # Priority: active (Dialogs/joined) > left > inactive
             if cid in active_chat_ids or entry["status"] == "active":
                 existing["status"] = "active"
                 existing["is_left"] = False
@@ -1605,7 +1641,6 @@ class MtprotoBridge:
                 if u not in existing["all_usernames"]:
                     existing["all_usernames"].append(u)
 
-        # 1. Dialogs (active chats)
         if isinstance(dlgs_res, list):
             for d in dlgs_res:
                 c = getattr(d, "chat", None)
@@ -1622,12 +1657,11 @@ class MtprotoBridge:
                     active_chat_ids.add(c.id)
                 if not (is_creator or adm):
                     continue
-                entry = self._serialize_owned_chat(raw_obj, "left" if is_left else "active", is_creator, adm, "Dialogs")
+                entry = self._serialize_owned_chat(raw_obj, "left" if is_left else "active", is_creator, adm, "Dialogs", hashes_map=hashes_map)
                 if not entry["members_count"] and getattr(c, "members_count", None):
                     entry["members_count"] = int(c.members_count)
                 _upsert(entry)
 
-        # 2. Public Owned / Admined (includes left=True public channels)
         if not isinstance(pub_res, Exception):
             for c in getattr(pub_res, "chats", []) or []:
                 if self._is_dead_raw_chat(c):
@@ -1640,9 +1674,8 @@ class MtprotoBridge:
                 st = "left" if is_left else "active"
                 if not is_left:
                     active_chat_ids.add(int(f"-100{c.id}"))
-                _upsert(self._serialize_owned_chat(c, st, is_creator, adm, "AdminedPublic"))
+                _upsert(self._serialize_owned_chat(c, st, is_creator, adm, "AdminedPublic", hashes_map=hashes_map))
 
-        # 3. Discussion-eligible Supergroups / Linked Groups (separate Inactive vs Left)
         if not isinstance(disc_res, Exception):
             for c in getattr(disc_res, "chats", []) or []:
                 if self._is_dead_raw_chat(c):
@@ -1654,9 +1687,8 @@ class MtprotoBridge:
                 is_channel_obj = bool(getattr(c, "broadcast", False) or getattr(c, "megagroup", False) or getattr(c, "access_hash", None))
                 cid_norm = int(f"-100{c.id}") if is_channel_obj else -abs(int(c.id))
                 st = "left" if getattr(c, "left", False) else ("active" if cid_norm in active_chat_ids else "inactive")
-                _upsert(self._serialize_owned_chat(c, st, is_creator, adm, "DiscussionGroups"))
+                _upsert(self._serialize_owned_chat(c, st, is_creator, adm, "DiscussionGroups", hashes_map=hashes_map))
 
-        # 4. Inactive Channels (separate Inactive vs genuinely Left)
         if not isinstance(inact_res, Exception):
             for c in getattr(inact_res, "chats", []) or []:
                 if self._is_dead_raw_chat(c):
@@ -1667,10 +1699,9 @@ class MtprotoBridge:
                     continue
                 cid_norm = int(f"-100{c.id}")
                 st = "left" if getattr(c, "left", False) else ("active" if cid_norm in active_chat_ids else "inactive")
-                _upsert(self._serialize_owned_chat(c, st, is_creator, adm, "InactiveChannels"))
+                _upsert(self._serialize_owned_chat(c, st, is_creator, adm, "InactiveChannels", hashes_map=hashes_map))
 
-        # 5. Any cached Takeout Left Channels (only if NOT currently joined in active_chat_ids)
-        for c in self._takeout_left_raw:
+        for c in takeout_raw:
             if self._is_dead_raw_chat(c):
                 continue
             is_creator = bool(getattr(c, "creator", False))
@@ -1681,9 +1712,11 @@ class MtprotoBridge:
             cid_norm = int(f"-100{c.id}") if is_channel_obj else -abs(int(c.id))
             if cid_norm in active_chat_ids:
                 continue
-            _upsert(self._serialize_owned_chat(c, "left", is_creator, adm, "TakeoutLeft"))
+            _upsert(self._serialize_owned_chat(c, "left", is_creator, adm, "TakeoutLeft", hashes_map=hashes_map))
 
-        live_items = await self._verify_and_hydrate_chats(client, merged, active_chat_ids)
+        live_items = await self._verify_and_hydrate_chats(
+            client, merged, active_chat_ids, hashes_map=hashes_map, dead_ids=dead_ids, verified_chats=verified_chats, verified_full=verified_full
+        )
         items = sorted(live_items, key=lambda x: (x["created_ts"] or 0), reverse=True)
 
         left_owned = [x for x in items if x["role"] == "creator" and x["status"] == "left"]
@@ -1691,15 +1724,13 @@ class MtprotoBridge:
         pub_owned = [x for x in items if x["role"] == "creator" and x["status"] == "active" and x["visibility"] == "public"]
         priv_owned = [x for x in items if x["role"] == "creator" and x["status"] == "active" and x["visibility"] == "private"]
         admined = [x for x in items if x["role"] == "admin"]
-
-        # Count how many public owned slots occupy Telegram's public link quota
         pub_slots = sum(1 for x in items if x["role"] == "creator" and x["visibility"] == "public")
 
-        payload = {
+        return {
             "ok": True,
             "latency_ms": max(1, round((time.perf_counter() - t0) * 1000)),
-            "takeout_scanned": bool(self._takeout_left_raw),
-            "filtered_dead_count": len(self._dead_chat_ids),
+            "takeout_scanned": bool(takeout_raw),
+            "filtered_dead_count": len(dead_ids),
             "summary": {
                 "total": len(items),
                 "public_owned": len(pub_owned),
@@ -1723,25 +1754,59 @@ class MtprotoBridge:
             "private_owned": priv_owned,
             "admined": admined,
         }
+
+    async def scan_ownership(self, force: bool = False) -> dict[str, Any]:
+        """Deep audit of Public Owned, Private Owned, Inactive Owned, Left Owned, and Admined Chats (Owner vault)."""
+        now = time.time()
+        if not force and self._own_cache and (now - self._own_cache[0]) < 120.0:
+            return self._own_cache[1]
+
+        client = await self._ensure_client()
+        if not client:
+            return {"ok": False, "error": "Owner MTProto vault is disabled / disconnected."}
+
+        if not self._left_cache_loaded and not self._takeout_left_raw and self._on_load_left_cache:
+            self._left_cache_loaded = True
+            try:
+                saved_rows = await self._on_load_left_cache()
+                if saved_rows:
+                    self._takeout_left_raw = [self._deserialize_takeout_stub(r) for r in saved_rows if r.get("id")]
+            except Exception:
+                pass
+
+        payload = await self._scan_ownership_core(
+            client, self._channel_hashes, self._dead_chat_ids, self._verified_chats_cache, self._verified_full_cache, self._takeout_left_raw
+        )
         self._own_cache = (time.time(), payload)
         return payload
 
-    async def scan_left_channels_takeout(self) -> dict[str, Any]:
-        """Use Telegram Takeout + channels.GetLeftChannels to uncover ALL left owned/admined chats."""
-        client = await self._ensure_client()
-        if not client:
-            return {"ok": False, "error": "MTProto bridge not connected."}
+    async def scan_ownership_for_user(self, user_id: int, session_string: str, force: bool = False) -> dict[str, Any]:
+        """Run isolated WhatIOwn & Left Owned scan using a user's linked String Session."""
+        if not (self.api_id and self.api_hash and session_string):
+            return {"ok": False, "error": "Linked String Session missing or Telegram API credentials unavailable."}
+        st = self._get_user_vault_state(user_id)
+        now = time.time()
+        if not force and st["own_cache"] and (now - st["own_cache"][0]) < 120.0:
+            return st["own_cache"][1]
+        cli = Client(f":user_{user_id}:", api_id=self.api_id, api_hash=self.api_hash, session_string=session_string, in_memory=True, no_updates=True)
+        try:
+            async with cli:
+                payload = await self._scan_ownership_core(
+                    cli, st["channel_hashes"], st["dead_chat_ids"], st["verified_chats"], st["verified_full"], st["takeout_left_raw"]
+                )
+            st["own_cache"] = (time.time(), payload)
+            return payload
+        except Exception as e:
+            return {"ok": False, "error": f"Vault session error: {e}"}
+
+    async def _run_takeout_left(self, client: Client) -> tuple[bool, list[Any], str]:
         try:
             tk = await client.invoke(raw.functions.account.InitTakeoutSession(message_channels=True, message_megagroups=True))
         except Exception as e:
             msg = str(e)
             if "TAKEOUT_INIT_DELAY" in msg:
-                return {
-                    "ok": False,
-                    "needs_approval": True,
-                    "error": f"Telegram requires approval in your `777000` Service Chat ({msg}). Open Telegram's message from Telegram (777000), tap Allow Export, then re-run!",
-                }
-            return {"ok": False, "error": msg}
+                return False, [], f"Telegram requires approval in your `777000` Service Chat ({msg}). Open Telegram's message from Telegram (777000), tap Allow Export, then re-run!"
+            return False, [], msg
 
         collected: list[Any] = []
         try:
@@ -1766,40 +1831,257 @@ class MtprotoBridge:
                 await client.invoke(raw.functions.account.FinishTakeoutSession(success=True))
             except Exception:
                 pass
+        return True, collected, ""
 
+    async def scan_left_channels_takeout(self) -> dict[str, Any]:
+        """Use Telegram Takeout + channels.GetLeftChannels to uncover ALL left owned/admined chats."""
+        client = await self._ensure_client()
+        if not client:
+            return {"ok": False, "error": "Owner MTProto vault is disconnected."}
+        ok, collected, err = await self._run_takeout_left(client)
+        if not ok:
+            return {"ok": False, "needs_approval": "TAKEOUT_INIT_DELAY" in err, "error": err}
         self._takeout_left_raw = collected
         self._left_cache_loaded = True
         self._own_cache = None
         await self._persist_takeout_cache()
         return await self.scan_ownership(force=True)
 
-    async def rejoin_channel(self, chat_id: int) -> dict[str, Any]:
-        """Attempt to rejoin one of the Owner's own Left Channels/Supergroups using cached access_hash."""
-        client = await self._ensure_client()
-        if not client:
-            return {"ok": False, "error": "MTProto not connected."}
+    async def scan_left_channels_takeout_for_user(self, user_id: int, session_string: str) -> dict[str, Any]:
+        if not (self.api_id and self.api_hash and session_string):
+            return {"ok": False, "error": "Vault session unavailable."}
+        st = self._get_user_vault_state(user_id)
+        cli = Client(f":utk_{user_id}:", api_id=self.api_id, api_hash=self.api_hash, session_string=session_string, in_memory=True, no_updates=True)
+        try:
+            async with cli:
+                ok, collected, err = await self._run_takeout_left(cli)
+                if not ok:
+                    return {"ok": False, "needs_approval": "TAKEOUT_INIT_DELAY" in err, "error": err}
+                st["takeout_left_raw"] = collected
+                st["own_cache"] = None
+                payload = await self._scan_ownership_core(
+                    cli, st["channel_hashes"], st["dead_chat_ids"], st["verified_chats"], st["verified_full"], st["takeout_left_raw"]
+                )
+            st["own_cache"] = (time.time(), payload)
+            return payload
+        except Exception as e:
+            return {"ok": False, "error": f"Takeout error: {e}"}
+
+    async def _rejoin_with_client(self, client: Client, chat_id: int, hashes_map: dict[int, int], takeout_raw: list[Any], verified_chats: dict[int, Any]) -> dict[str, Any]:
         raw_id = abs(int(str(chat_id).replace("-100", "")))
-        if raw_id not in self._channel_hashes:
-            await self.scan_ownership(force=True)
-        ah = self._channel_hashes.get(raw_id)
+        ah = hashes_map.get(raw_id)
         try:
             if ah:
                 await client.invoke(raw.functions.channels.JoinChannel(channel=raw.types.InputChannel(channel_id=raw_id, access_hash=ah)))
             else:
                 await client.join_chat(chat_id)
-            self._takeout_left_raw = [c for c in self._takeout_left_raw if int(getattr(c, "id", 0) or 0) != raw_id]
-            self._verified_chats_cache.pop(raw_id, None)
-            self._own_cache = None
-            await self._persist_takeout_cache()
+            takeout_raw[:] = [c for c in takeout_raw if int(getattr(c, "id", 0) or 0) != raw_id]
+            verified_chats.pop(raw_id, None)
             return {"ok": True, "chat_id": chat_id}
         except Exception as e:
             err = str(e)
             err_u = err.upper()
             dead = any(tok in err_u for tok in ("CHANNEL_INVALID", "CHANNEL_PRIVATE", "CHAT_INVALID", "PEER_ID_INVALID", "CHANNEL_BANNED"))
             if dead:
-                self._dead_chat_ids.add(raw_id)
-                self._takeout_left_raw = [c for c in self._takeout_left_raw if int(getattr(c, "id", 0) or 0) != raw_id]
-                self._verified_chats_cache.pop(raw_id, None)
-                self._own_cache = None
-                await self._persist_takeout_cache()
-            return {"ok": False, "dead": dead, "error": err}
+                takeout_raw[:] = [c for c in takeout_raw if int(getattr(c, "id", 0) or 0) != raw_id]
+            return {"ok": False, "error": err, "dead": dead, "chat_id": chat_id, "raw_id": raw_id}
+
+    async def rejoin_channel(self, chat_id: int) -> dict[str, Any]:
+        """Attempt to rejoin one of the Owner's own Left Channels/Supergroups using cached access_hash."""
+        client = await self._ensure_client()
+        if not client:
+            return {"ok": False, "error": "Owner MTProto vault is disconnected."}
+        raw_id = abs(int(str(chat_id).replace("-100", "")))
+        if raw_id not in self._channel_hashes:
+            await self.scan_ownership(force=True)
+        res = await self._rejoin_with_client(client, chat_id, self._channel_hashes, self._takeout_left_raw, self._verified_chats_cache)
+        if res.get("dead"):
+            self._dead_chat_ids.add(raw_id)
+        self._own_cache = None
+        if res.get("ok") or res.get("dead"):
+            await self._persist_takeout_cache()
+        return res
+
+    async def rejoin_channel_for_user(self, user_id: int, session_string: str, chat_id: int) -> dict[str, Any]:
+        if not (self.api_id and self.api_hash and session_string):
+            return {"ok": False, "error": "Vault session unavailable."}
+        st = self._get_user_vault_state(user_id)
+        cli = Client(f":urj_{user_id}:", api_id=self.api_id, api_hash=self.api_hash, session_string=session_string, in_memory=True, no_updates=True)
+        try:
+            async with cli:
+                res = await self._rejoin_with_client(cli, chat_id, st["channel_hashes"], st["takeout_left_raw"], st["verified_chats"])
+            if res.get("dead"):
+                st["dead_chat_ids"].add(res.get("raw_id"))
+            st["own_cache"] = None
+            return res
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    # ---------------- STRING SESSION GENERATOR & VAULT LIFECYCLE ----------------
+
+    async def _cleanup_pending_auth(self, user_id: int) -> None:
+        old = self._pending_auth.pop(user_id, None)
+        if old and old.get("client"):
+            try:
+                await old["client"].disconnect()
+            except Exception:
+                pass
+
+    async def start_string_login(self, user_id: int, phone: str) -> dict[str, Any]:
+        if not (self.api_id and self.api_hash):
+            return {"ok": False, "error": "Telegram API_ID / API_HASH not configured on server."}
+        clean_phone = "+" + "".join(ch for ch in phone if ch.isdigit())
+        if len(clean_phone) < 8:
+            return {"ok": False, "error": "Enter a valid international phone number (e.g. +919876543210)."}
+        await self._cleanup_pending_auth(user_id)
+        cli = Client(f":auth_{user_id}_{int(time.time())}:", api_id=self.api_id, api_hash=self.api_hash, in_memory=True, no_updates=True)
+        try:
+            await cli.connect()
+            sent = await cli.send_code(clean_phone)
+            self._pending_auth[user_id] = {
+                "client": cli,
+                "phone": clean_phone,
+                "hash": sent.phone_code_hash,
+                "ts": time.time(),
+            }
+            return {"ok": True, "phone": clean_phone}
+        except Exception as e:
+            try:
+                await cli.disconnect()
+            except Exception:
+                pass
+            return {"ok": False, "error": f"Failed to send code: {e}"}
+
+    async def verify_string_code(self, user_id: int, code: str) -> dict[str, Any]:
+        flow = self._pending_auth.get(user_id)
+        if not flow or (time.time() - flow["ts"]) > 300:
+            await self._cleanup_pending_auth(user_id)
+            return {"ok": False, "error": "Login session expired. Request a new code."}
+        cli: Client = flow["client"]
+        clean_code = "".join(ch for ch in (code or "") if ch.isdigit())
+        try:
+            await cli.sign_in(flow["phone"], flow["hash"], clean_code)
+            s_str = await cli.export_session_string()
+            me = await cli.get_me()
+            await self._cleanup_pending_auth(user_id)
+            return {
+                "ok": True,
+                "session_string": s_str,
+                "account": {
+                    "id": int(me.id),
+                    "full_name": " ".join(p for p in [getattr(me, "first_name", ""), getattr(me, "last_name", "")] if p).strip() or "Account",
+                    "username": getattr(me, "username", "") or "",
+                },
+            }
+        except Exception as e:
+            ename = type(e).__name__.upper() + " " + str(e).upper()
+            if "SESSION_PASSWORD_NEEDED" in ename or "SESSIONPASSWORDNEEDED" in ename:
+                flow["ts"] = time.time()
+                return {"ok": False, "need_2fa": True, "error": "Two-step verification password required."}
+            return {"ok": False, "error": f"Invalid or expired OTP code: {e}"}
+
+    async def verify_string_2fa(self, user_id: int, password: str) -> dict[str, Any]:
+        flow = self._pending_auth.get(user_id)
+        if not flow or (time.time() - flow["ts"]) > 300:
+            await self._cleanup_pending_auth(user_id)
+            return {"ok": False, "error": "Login session expired. Start again."}
+        cli: Client = flow["client"]
+        try:
+            await cli.check_password(password)
+            s_str = await cli.export_session_string()
+            me = await cli.get_me()
+            await self._cleanup_pending_auth(user_id)
+            return {
+                "ok": True,
+                "session_string": s_str,
+                "account": {
+                    "id": int(me.id),
+                    "full_name": " ".join(p for p in [getattr(me, "first_name", ""), getattr(me, "last_name", "")] if p).strip() or "Account",
+                    "username": getattr(me, "username", "") or "",
+                },
+            }
+        except Exception as e:
+            return {"ok": False, "error": f"Invalid 2FA password: {e}"}
+
+    async def validate_session_string(self, session_string: str) -> dict[str, Any]:
+        if not (self.api_id and self.api_hash):
+            return {"ok": False, "error": "Server API credentials missing."}
+        s_clean = (session_string or "").strip()
+        if len(s_clean) < 80:
+            return {"ok": False, "error": "Invalid Pyrogram session string format."}
+        cli = Client(":val_sess:", api_id=self.api_id, api_hash=self.api_hash, session_string=s_clean, in_memory=True, no_updates=True)
+        try:
+            async with cli:
+                me = await cli.get_me()
+            return {
+                "ok": True,
+                "account": {
+                    "id": int(me.id),
+                    "full_name": " ".join(p for p in [getattr(me, "first_name", ""), getattr(me, "last_name", "")] if p).strip() or "Account",
+                    "username": getattr(me, "username", "") or "",
+                },
+            }
+        except Exception as e:
+            return {"ok": False, "error": f"Session string invalid or revoked: {e}"}
+
+    async def revoke_and_clear_user_vault(self, user_id: int, session_string: str = "", log_out_telegram: bool = False) -> dict[str, Any]:
+        self._user_vaults.pop(user_id, None)
+        await self._cleanup_pending_auth(user_id)
+        logged_out = False
+        if log_out_telegram and session_string and self.api_id and self.api_hash:
+            cli = Client(f":logout_{user_id}:", api_id=self.api_id, api_hash=self.api_hash, session_string=session_string, in_memory=True, no_updates=True)
+            try:
+                await cli.connect()
+                await cli.log_out()
+                logged_out = True
+            except Exception as e:
+                try:
+                    await cli.disconnect()
+                except Exception:
+                    pass
+                return {"ok": True, "logged_out_telegram": False, "note": f"Removed from bot, Telegram log_out notice: {e}"}
+        return {"ok": True, "logged_out_telegram": logged_out}
+
+    async def set_owner_vault_state(self, action: str) -> dict[str, Any]:
+        if action in ("disable", "logout"):
+            self.owner_disabled = True
+            logged_out = False
+            if action == "logout" and self.session_string and self.api_id and self.api_hash:
+                async with self._lock:
+                    if self._client is not None:
+                        try:
+                            await self._client.log_out()
+                            logged_out = True
+                        except Exception:
+                            try:
+                                await self._client.stop()
+                            except Exception:
+                                pass
+                        self._client = None
+                if not logged_out:
+                    cli = Client(":own_logout:", api_id=self.api_id, api_hash=self.api_hash, session_string=self.session_string, in_memory=True, no_updates=True)
+                    try:
+                        await cli.connect()
+                        await cli.log_out()
+                        logged_out = True
+                    except Exception:
+                        try:
+                            await cli.disconnect()
+                        except Exception:
+                            pass
+            else:
+                await self.close()
+            self._own_cache = None
+            self._takeout_left_raw = []
+            self._channel_hashes.clear()
+            self._verified_chats_cache.clear()
+            self._verified_full_cache.clear()
+            if self._on_save_left_cache:
+                try:
+                    await self._on_save_left_cache([])
+                except Exception:
+                    pass
+            return {"ok": True, "owner_disabled": True, "logged_out_telegram": logged_out}
+        self.owner_disabled = False
+        self._own_cache = None
+        return {"ok": True, "owner_disabled": False}

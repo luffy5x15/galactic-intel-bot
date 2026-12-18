@@ -367,7 +367,9 @@ def run_tests():
             assert client.post("/api/owner/whatiown/takeout", headers=user_hdr).status_code == 403
             assert client.post("/api/owner/whatiown/rejoin", json={"chat_id": -1001}, headers=user_hdr).status_code == 403
 
+            orig_en_own = app_main.mtproto.enabled
             orig_scan_own = app_main.mtproto.scan_ownership
+            app_main.mtproto.enabled = True
             async def mock_scan_own(force=False):
                 return {
                     "ok": True, "latency_ms": 12, "takeout_scanned": False, "filtered_dead_count": 2,
@@ -460,6 +462,7 @@ def run_tests():
                 finally:
                     app_main.mtproto.rejoin_channel = orig_rj
             finally:
+                app_main.mtproto.enabled = orig_en_own
                 app_main.mtproto.scan_ownership = orig_scan_own
 
             # 12. Native <tg-slideshow> + Layer 220 Stars Level, Profile Music & Symmetrical Sections
@@ -559,8 +562,7 @@ def run_tests():
                 },
             })
             alt_msg = [p for m, p in captured_calls if m == "sendRichMessage"][-1]
-            assert "Session Scope Notice" in alt_msg["rich_message"]["html"] and "5005777092" in alt_msg["rich_message"]["html"]
-            assert "Empire Vault" not in json.dumps(alt_msg["reply_markup"])
+            assert "Connect String Session" in alt_msg["rich_message"]["html"] and "5005777092" in alt_msg["rich_message"]["html"]
 
             # 15. External viewer phone/contact privacy check (cannot leak owner's userbot phone or Mutual Contact badge)
             orig_mt_en = app_main.mtproto.enabled
@@ -582,6 +584,40 @@ def run_tests():
             finally:
                 app_main.mtproto.enabled = orig_mt_en
                 app_main.mtproto.inspect_peer = orig_insp
+
+            # 16. Encrypted Multi-User String Vault + Self-Delete + Owner Leave/Kick Controls
+            app_main.db.set_vault_secret("super-secret-vault-key")
+            raw_demo_sess = "BV_DEMO_" + ("X" * 90)
+            _aio.run(app_main.db.save_user_session(5005777092, 5005777092, "Rias Gremory", "rias_alt", raw_demo_sess))
+            raw_db_row = _aio.run(app_main.db._fetchone("SELECT enc_session FROM user_sessions WHERE user_id = ?", 5005777092))
+            assert raw_db_row and raw_demo_sess not in raw_db_row["enc_session"]
+            dec_row = _aio.run(app_main.db.get_user_session(5005777092))
+            assert dec_row and dec_row["session_string"] == raw_demo_sess
+
+            alt_hdr = {"X-Telegram-Init-Data": make_init_data(5005777092, "Rias Gremory")}
+            assert client.get("/api/owner/vaults", headers=alt_hdr).status_code == 403
+            assert client.post("/api/owner/vaults/kick", json={"target_user_id": 5005777092}, headers=alt_hdr).status_code == 403
+            assert client.post("/api/owner/vaults/owner-leave", json={"action": "disable"}, headers=alt_hdr).status_code == 403
+
+            orig_user_own = app_main.mtproto.scan_ownership_for_user
+            async def _mock_u_own(u_id, s_str, force=False):
+                return {"ok": True, "summary": {"total": 1, "left_owned": 1}, "items": [], "left_owned": []}
+            app_main.mtproto.scan_ownership_for_user = _mock_u_own
+            try:
+                assert client.get("/api/owner/whatiown", headers=alt_hdr).status_code == 200
+                ov_list = client.get("/api/owner/vaults", headers=owner_hdr).json()
+                assert ov_list["ok"] and any(v["user_id"] == 5005777092 for v in ov_list["vaults"])
+                # Alt user removes her own string
+                del_res = client.post("/api/vault/delete", json={"revoke_telegram": False}, headers=alt_hdr).json()
+                assert del_res["deleted"] is True
+                assert client.get("/api/owner/whatiown", headers=alt_hdr).status_code == 403
+                # Owner leaves primary string & re-enables
+                lv = client.post("/api/owner/vaults/owner-leave", json={"action": "disable"}, headers=owner_hdr).json()
+                assert lv["owner_disabled"] is True and app_main.mtproto.owner_disabled is True
+                re = client.post("/api/owner/vaults/owner-leave", json={"action": "enable"}, headers=owner_hdr).json()
+                assert re["owner_disabled"] is False and app_main.mtproto.owner_disabled is False
+            finally:
+                app_main.mtproto.scan_ownership_for_user = orig_user_own
         finally:
             app_main.bot_api.call = orig_call
             app_main.bot_api.download_file_by_id = orig_dl

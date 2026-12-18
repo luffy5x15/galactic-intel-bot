@@ -25,6 +25,7 @@ from app.renderers import (
     render_intel_rich_html,
     render_ownership_rich_html,
     render_risk_rich_html,
+    render_vault_manager_rich_html,
 )
 
 
@@ -543,6 +544,45 @@ class BotRouter:
             await self._handle_whatiown(chat_id, msg_id, uid, filter_key=fk, picker_only=(cmd_lower == "/ownpicker"))
             return
 
+        if cmd_lower in ("/string", "/connect_vault", "/genstring", "/vaults", "/leave_string"):
+            if not is_private:
+                await self.bot_api.send_message(chat_id, "🔐 Please run <code>/string</code> inside private DM with the bot.", reply_to_message_id=msg_id)
+                return
+            await self._handle_vault_manager(chat_id, msg_id, uid, owner_panel=(cmd_lower in ("/vaults", "/leave_string")))
+            return
+
+        if cmd_lower == "/link":
+            if not is_private:
+                await self.bot_api.send_message(chat_id, "🔒 Only use <code>/link</code> inside private DM!", reply_to_message_id=msg_id)
+                return
+            if msg_id:
+                self._bg(self.bot_api.call("deleteMessage", {"chat_id": chat_id, "message_id": msg_id}))
+            if not rest:
+                await self.bot_api.send_message(chat_id, "🔑 Usage: <code>/link &lt;pyrogram_session_string&gt;</code> — or tap <b>🔑 String Session</b> to generate one securely via WebApp!")
+                return
+            val = await self.mtproto.validate_session_string(rest)
+            if not val.get("ok"):
+                await self.bot_api.send_message(chat_id, f"⚠️ {_esc(val.get('error'))}")
+                return
+            acc = val["account"]
+            await self.db.save_user_session(uid, acc["id"], acc["full_name"], acc["username"], rest.strip())
+            self.mtproto._user_vaults.pop(uid, None)
+            await self.bot_api.send_message(chat_id, f"🔐 <b>String Vault Connected!</b>\nAccount: <b>{_esc(acc['full_name'])}</b> (<code>{acc['id']}</code>)\nTap <b>👻 Left Owned Vault</b> or run <code>/leftowned</code> anytime!")
+            return
+
+        if cmd_lower in ("/disconnect_vault", "/removestring", "/delstring"):
+            if not is_private:
+                await self.bot_api.send_message(chat_id, "🔐 Please run inside DM with the bot.", reply_to_message_id=msg_id)
+                return
+            uv = await self.db.get_user_session(uid)
+            if not uv:
+                await self.bot_api.send_message(chat_id, "⚪ No personal String Session is linked for your account.")
+                return
+            await self.mtproto.revoke_and_clear_user_vault(uid, uv.get("session_string", ""), log_out_telegram=False)
+            await self.db.delete_user_session(uid)
+            await self.bot_api.send_message(chat_id, "🗑️ <b>Your String Session has been removed from this bot.</b>\n<i>Tip: Use <code>/string</code> and tap Log Out &amp; Delete if you also want to terminate it inside Telegram Devices.</i>")
+            return
+
         if cmd_lower in ("/ping", "/speed"):
             t_p = time.perf_counter()
             stats = await self.db.get_stats()
@@ -708,6 +748,9 @@ class BotRouter:
             if "left owned" in t_low:
                 await self._handle_whatiown(chat_id, msg_id, uid, filter_key="left")
                 return
+            if "string session" in t_low or "connect string" in t_low:
+                await self._handle_vault_manager(chat_id, msg_id, uid)
+                return
             if "what i own" in t_low:
                 await self._handle_whatiown(chat_id, msg_id, uid, filter_key="all")
                 return
@@ -826,6 +869,34 @@ class BotRouter:
         else:
             await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, reply_to_message_id=msg_id, message_thread_id=thread_id, ephemeral_params=ephem)
 
+    async def _get_vault_context(self, uid: int) -> tuple[str, dict[str, Any] | None]:
+        """Resolve which ownership engine runs for uid: ('owner', None), ('user', session_dict), or ('none', None)."""
+        if uid == self.settings.owner_id and not self.mtproto.owner_disabled and self.mtproto.enabled:
+            return "owner", None
+        uv = await self.db.get_user_session(uid)
+        if uv and uv.get("session_string"):
+            return "user", uv
+        return "none", None
+
+    async def _handle_vault_manager(self, chat_id: int, msg_id: int | None, uid: int, owner_panel: bool = False, edit_mid: int | None = None) -> None:
+        is_owner = uid == self.settings.owner_id
+        uv = await self.db.get_user_session(uid)
+        all_vaults = await self.db.list_user_sessions_safe() if is_owner else []
+        rich, fb, mk = render_vault_manager_rich_html(
+            uid,
+            user_vault=uv,
+            is_owner=(is_owner or owner_panel),
+            owner_disabled=self.mtproto.owner_disabled,
+            all_vaults=all_vaults,
+            public_url=self.settings.public_url,
+            bot_username=self.bot_username,
+        )
+        if edit_mid:
+            ed = await self.bot_api.edit_rich_message(chat_id, edit_mid, rich, reply_markup=mk)
+            if ed.get("ok") or "not modified" in str(ed.get("description") or "").lower():
+                return
+        await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=mk, reply_to_message_id=msg_id)
+
     async def _handle_whatiown(
         self,
         chat_id: int,
@@ -835,29 +906,35 @@ class BotRouter:
         picker_only: bool = False,
     ) -> None:
         is_owner = uid == self.settings.owner_id
-        # Switch keyboard to Public/Private/Forum/Admin Ownership Picker for ALL users
+        mode, uv = await self._get_vault_context(uid)
         kb = build_ownership_picker_keyboard(self.settings.public_url, is_owner=is_owner)
-        if not is_owner or picker_only:
-            if not is_owner and filter_key == "left":
+        if mode == "none" or picker_only:
+            if mode == "none" and filter_key == "left":
                 rich = (
-                    f"<h3>👻 Left Owned Vault — Session Scope Notice</h3>"
-                    f"<p>Telegram Bot API cannot read <b>left or inactive channels</b> of external accounts — not even native bots like <code>@WhatIOwnBot</code> can see left chats.</p>"
+                    f"<h3>👻 Left Owned Vault — Connect String Session</h3>"
+                    f"<p>Telegram Bot API cannot read <b>left or inactive channels</b> without an authenticated session for your Telegram account (<code>{uid}</code>).</p>"
                     f"<table bordered striped compact>"
-                    f"<tr><th>Property</th><th>Status</th></tr>"
-                    f"<tr><td><b>📱 Your Account ID</b></td><td><code>{uid}</code> (Alt / External User)</td></tr>"
-                    f"<tr><td><b>🔐 Connected Userbot Vault</b></td><td><code>{self.settings.owner_id}</code> (Only linked MTProto session can scan Left &amp; Inactive channels)</td></tr>"
-                    f"<tr><td><b>✅ What Works Here Now</b></td><td>Use the <b>7 colored buttons below</b> (Public Owned, Private Owned, Owned Forums, Admined) — works natively for <b>any</b> Telegram account!</td></tr>"
+                    f"<tr><th>Option</th><th>How To Use</th></tr>"
+                    f"<tr><td><b>🔑 Generate String</b></td><td>Tap <b>🔑 Generate / Manage String</b> below to generate &amp; link a String Session safely in Studio</td></tr>"
+                    f"<tr><td><b>📋 Existing String</b></td><td>Or run <code>/link &lt;pyrogram_string&gt;</code> (your message auto-deletes)</td></tr>"
+                    f"<tr><td><b>✅ Active Pickers</b></td><td>All 7 colored buttons below work right now with zero login</td></tr>"
                     f"</table>"
-                    f"<p><i>💡 Need Left Owned on this alt account too? Add a Userbot session for account <code>{uid}</code> in bot configuration.</i></p>"
-                    f"<footer>🌌 @{_esc(self.bot_username)} · Privacy &amp; Session Guard</footer>"
+                    f"<footer>🌌 @{_esc(self.bot_username)} · Multi-Account String Vault</footer>"
                 )
                 fb = (
-                    f"👻 <b>Left Owned Vault — Account Scope</b>\n"
-                    f"Telegram bots cannot inspect channels you already left unless an MTProto Userbot session is logged into your account (<code>{uid}</code>).\n"
-                    f"Active vault is currently linked to <code>{self.settings.owner_id}</code>.\n"
-                    f"All active <b>Public / Private / Forum / Admined</b> pickers below work for every account!"
+                    f"👻 <b>Left Owned Vault ({uid})</b>\n"
+                    f"Generate or connect your String Session via <code>/string</code> or the Studio button below to unlock Left Owned &amp; Takeout Scan!\n"
+                    f"All active <b>Public / Private / Forum / Admined</b> pickers below already work."
                 )
-                await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=kb, reply_to_message_id=msg_id)
+                inline_rows = []
+                if self.settings.public_url:
+                    inline_rows.append([{"text": "🔑 Generate / Connect String (Studio)", "web_app": {"url": f"{self.settings.public_url}?tab=empire"}, "style": "primary"}])
+                await self.bot_api.send_rich_message(
+                    chat_id, rich, fb,
+                    reply_markup={"inline_keyboard": inline_rows} if inline_rows else kb,
+                    reply_to_message_id=msg_id,
+                )
+                await self.bot_api.send_message(chat_id, "🎯 Use the <b>🔑 String Session</b> or active <b>Public / Private</b> keyboard buttons below:", reply_markup=kb)
                 return
 
             rich = (
@@ -869,17 +946,18 @@ class BotRouter:
                 f"<tr><td>🔒 Private Owned</td><td>Private Channels &amp; Groups you founded without @username</td></tr>"
                 f"<tr><td>📬 Owned Forums</td><td>Topic Forums owned by you</td></tr>"
                 f"<tr><td>🛡️ Admined Chats</td><td>Channels &amp; Groups where you hold Admin rights</td></tr>"
+                f"<tr><td>👻 Left Owned Vault</td><td>Requires your personal String Session (tap <b>🔑 String Session</b>)</td></tr>"
                 f"</table>"
-                f"<p><i>💡 Picking any chat returns its full DC, Creation Date, Member Count, Trust Score &amp; Copy ID card. (Note: 👻 Left Owned Vault only runs on Userbot-linked accounts.)</i></p>"
                 f"<footer>🌌 @{_esc(self.bot_username)} · Ownership Picker</footer>"
             )
-            fb = "👑 <b>What Do I Own & Admin Picker</b>\nUse the colored keyboard below to pick your Public Owned, Private Owned, Forum, or Admined chats!"
+            fb = "👑 <b>What Do I Own & Admin Picker</b>\nUse the colored keyboard below or tap <b>🔑 String Session</b> to unlock Left Owned channels!"
             await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=kb, reply_to_message_id=msg_id)
             return
 
         # Send immediate progress message when cache is cold so user sees instant feedback
+        has_warm_own = bool(self.mtproto._own_cache if mode == "owner" else (self.mtproto._user_vaults.get(uid) or {}).get("own_cache"))
         prog_mid = None
-        if not self.mtproto._own_cache:
+        if not has_warm_own:
             prog = await self.bot_api.send_message(
                 chat_id,
                 "👑 <b>Scanning Public, Private, Left &amp; Admined Chats…</b>",
@@ -887,12 +965,16 @@ class BotRouter:
             )
             prog_mid = (prog.get("result") or {}).get("message_id")
 
-        own = await self.mtproto.scan_ownership()
+        own = (
+            await self.mtproto.scan_ownership()
+            if mode == "owner"
+            else await self.mtproto.scan_ownership_for_user(uid, uv["session_string"])
+        )
         if not own.get("ok"):
             await self.bot_api.send_message(chat_id, f"⚠️ {_esc(own.get('error'))}", reply_markup=kb, reply_to_message_id=msg_id)
             return
         rich, fb, inline_mk = render_ownership_rich_html(
-            own, filter_key=filter_key, page=0, bot_username=self.bot_username, public_url=self.settings.public_url
+            own, filter_key=filter_key, page=0, bot_username=self.bot_username, public_url=self.settings.public_url, has_user_vault=(mode == "user")
         )
         if prog_mid:
             ed = await self.bot_api.edit_rich_message(chat_id, prog_mid, rich, reply_markup=inline_mk)
@@ -902,7 +984,7 @@ class BotRouter:
             await self.bot_api.send_rich_message(chat_id, rich, fb, reply_markup=inline_mk, reply_to_message_id=msg_id)
         await self.bot_api.send_message(
             chat_id,
-            "🎯 <i>Optional:</i> Use the <b>Public / Private / Forum</b> picker keyboard below anytime, or tap inline filters above!",
+            "🎯 <i>Optional:</i> Use the <b>Public / Private / Forum</b> picker or <b>🔑 String Session</b> keyboard below!",
             reply_markup=kb,
         )
 
@@ -1301,9 +1383,47 @@ class BotRouter:
             await _ack("")
             return
 
-        if action in ("wo", "woref", "wotk", "worejoin", "wolook"):
+        if action == "vaultdel" and uid:
+            hard = (parts[1] if len(parts) > 1 else "soft") == "hard"
+            uv = await self.db.get_user_session(uid)
+            if not uv:
+                await _ack("⚪ No linked string found.")
+                return
+            await self.mtproto.revoke_and_clear_user_vault(uid, uv.get("session_string", ""), log_out_telegram=hard)
+            await self.db.delete_user_session(uid)
+            await _ack("💥 Logged out & removed string!" if hard else "🗑️ Removed string from bot!")
+            await self._handle_vault_manager(chat_id, None, uid, edit_mid=msg.get("message_id"))
+            return
+
+        if action in ("vaultkick", "vaultnuke") and len(parts) >= 2:
             if uid != self.settings.owner_id:
-                await _ack("🔒 Owner vault only!")
+                await _ack("🔒 Owner only!")
+                return
+            target_uid = int(parts[1]) if parts[1].isdigit() else 0
+            hard = action == "vaultnuke"
+            uv = await self.db.get_user_session(target_uid)
+            if uv:
+                await self.mtproto.revoke_and_clear_user_vault(target_uid, uv.get("session_string", ""), log_out_telegram=hard)
+                await self.db.delete_user_session(target_uid)
+            await _ack(f"🗑️ Removed User {target_uid} string!")
+            await self._handle_vault_manager(chat_id, None, uid, owner_panel=True, edit_mid=msg.get("message_id"))
+            return
+
+        if action == "vaultown" and len(parts) >= 2:
+            if uid != self.settings.owner_id:
+                await _ack("🔒 Owner only!")
+                return
+            sub = parts[1]
+            res_own = await self.mtproto.set_owner_vault_state(sub)
+            await self.db.set_setting("OWNER_VAULT_DISABLED", "true" if res_own.get("owner_disabled") else "false")
+            await _ack("🛑 Owner String Left / Disabled!" if res_own.get("owner_disabled") else "🟢 Owner Vault Re-Enabled!")
+            await self._handle_vault_manager(chat_id, None, uid, owner_panel=True, edit_mid=msg.get("message_id"))
+            return
+
+        if action in ("wo", "woref", "wotk", "worejoin", "wolook"):
+            mode, uv = await self._get_vault_context(uid or 0)
+            if mode == "none":
+                await _ack("🔑 Connect your String Session first (/string)!")
                 return
             if action == "wolook":
                 tgt_cid = parts[1] if len(parts) > 1 else ""
@@ -1317,41 +1437,61 @@ class BotRouter:
                 fk = rest_parts[2] if len(rest_parts) > 2 else "left"
                 pg = int(rest_parts[3]) if len(rest_parts) > 3 and rest_parts[3].isdigit() else 0
                 cid_i = int(cid_s) if cid_s.lstrip("-").isdigit() else 0
-                rj = await self.mtproto.rejoin_channel(cid_i)
+                rj = (
+                    await self.mtproto.rejoin_channel(cid_i)
+                    if mode == "owner"
+                    else await self.mtproto.rejoin_channel_for_user(uid, uv["session_string"], cid_i)
+                )
                 if rj.get("ok"):
                     await _ack("🟢 Rejoined channel!")
                 elif rj.get("dead"):
                     await _ack("⚠️ Channel no longer exists — removed from list!")
                 else:
                     await _ack(f"⚠️ {str(rj.get('error') or 'Cannot rejoin')[:120]}")
-                own = await self.mtproto.scan_ownership(force=bool(rj.get("ok")))
+                own = (
+                    await self.mtproto.scan_ownership(force=bool(rj.get("ok")))
+                    if mode == "owner"
+                    else await self.mtproto.scan_ownership_for_user(uid, uv["session_string"], force=bool(rj.get("ok")))
+                )
                 if not own.get("ok"):
                     return
                 rich, fb, inline_mk = render_ownership_rich_html(
-                    own, filter_key=fk, page=pg, bot_username=self.bot_username, public_url=self.settings.public_url
+                    own, filter_key=fk, page=pg, bot_username=self.bot_username, public_url=self.settings.public_url, has_user_vault=(mode == "user")
                 )
                 await self.bot_api.edit_rich_message(chat_id, msg.get("message_id"), rich, reply_markup=inline_mk)
                 return
             if action == "wotk":
                 await _ack("👻 Running Takeout Left Scan...")
-                own = await self.mtproto.scan_left_channels_takeout()
+                own = (
+                    await self.mtproto.scan_left_channels_takeout()
+                    if mode == "owner"
+                    else await self.mtproto.scan_left_channels_takeout_for_user(uid, uv["session_string"])
+                )
                 if not own.get("ok"):
                     await self.bot_api.send_message(chat_id, f"⚠️ <b>Takeout Scan Notice:</b>\n{_esc(own.get('error'))}")
                     return
                 fk, pg = "left", 0
             elif action == "woref":
                 await _ack("🔄 Rescanning...")
-                own = await self.mtproto.scan_ownership(force=True)
+                own = (
+                    await self.mtproto.scan_ownership(force=True)
+                    if mode == "owner"
+                    else await self.mtproto.scan_ownership_for_user(uid, uv["session_string"], force=True)
+                )
                 fk, pg = (parts[1] if len(parts) > 1 else "all"), 0
             else:
                 fk = parts[1] if len(parts) > 1 else "all"
                 pg = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
                 await _ack(f"📂 {fk.upper()} p.{pg + 1}")
-                own = await self.mtproto.scan_ownership()
+                own = (
+                    await self.mtproto.scan_ownership()
+                    if mode == "owner"
+                    else await self.mtproto.scan_ownership_for_user(uid, uv["session_string"])
+                )
             if not own.get("ok"):
                 return
             rich, fb, inline_mk = render_ownership_rich_html(
-                own, filter_key=fk, page=pg, bot_username=self.bot_username, public_url=self.settings.public_url
+                own, filter_key=fk, page=pg, bot_username=self.bot_username, public_url=self.settings.public_url, has_user_vault=(mode == "user")
             )
             res_ed = await self.bot_api.edit_rich_message(chat_id, msg.get("message_id"), rich, reply_markup=inline_mk)
             if not res_ed.get("ok"):

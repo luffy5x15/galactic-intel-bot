@@ -96,6 +96,8 @@ async def _load_left_cache() -> list[dict[str, Any]]:
 async def lifespan(app: FastAPI):
     global router
     await db.init()
+    db.set_vault_secret(f"{settings.bot_token}:{settings.webhook_secret}")
+    mtproto.owner_disabled = (await db.get_settings()).get("OWNER_VAULT_DISABLED", "false") == "true"
     mtproto.set_observation_callbacks(on_peer_obs=_on_mtproto_peer_obs, on_batch_obs=_on_mtproto_batch_obs)
     mtproto.set_left_cache_callbacks(on_save=_save_left_cache, on_load=_load_left_cache)
     bot_username = "GalacticIntel_bot"
@@ -144,6 +146,7 @@ async def lifespan(app: FastAPI):
                     {"command": "watchlist", "description": "Manage Watched Peers"},
                     {"command": "whatiown", "description": "Owned, Inactive & Left Channel Vault"},
                     {"command": "leftowned", "description": "Left Owned Channels With Rejoin Buttons"},
+                    {"command": "string", "description": "Generate, Link or Remove String Session"},
                     {"command": "sg_on", "description": "Enable Group Change Alerts (Admins)"},
                     {"command": "ping", "description": "Live Speed & Latency Telemetry"},
                     {"command": "help", "description": "Full Command Guide"},
@@ -151,8 +154,9 @@ async def lifespan(app: FastAPI):
             })
     router = BotRouter(settings, bot_api, mtproto, intel_service, db, bot_username=bot_username)
     # Warm MTProto dialogs + contacts in background so numeric IDs resolve instantly without slowing boot
-    warm_task = asyncio.create_task(mtproto.warmup(limit=200)) if mtproto.enabled else None
-    watch_task = asyncio.create_task(_sangmata_watch_loop()) if mtproto.enabled else None
+    mtproto_active = mtproto.enabled and not mtproto.owner_disabled
+    warm_task = asyncio.create_task(mtproto.warmup(limit=200)) if mtproto_active else None
+    watch_task = asyncio.create_task(_sangmata_watch_loop()) if mtproto_active else None
     try:
         yield
     finally:
@@ -278,6 +282,35 @@ class BanReq(BaseModel):
     reason: str = Field(default="", max_length=200)
 
 
+class VaultPhoneReq(BaseModel):
+    phone: str = Field(..., min_length=6, max_length=32)
+
+
+class VaultCodeReq(BaseModel):
+    code: str = Field(..., min_length=3, max_length=16)
+
+
+class Vault2FAReq(BaseModel):
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+class VaultLinkReq(BaseModel):
+    session_string: str = Field(..., min_length=50, max_length=2048)
+
+
+class VaultDeleteReq(BaseModel):
+    revoke_telegram: bool = False
+
+
+class OwnerKickVaultReq(BaseModel):
+    target_user_id: int
+    revoke_telegram: bool = False
+
+
+class OwnerLeaveVaultReq(BaseModel):
+    action: str = Field(..., pattern="^(disable|logout|enable)$")
+
+
 @app.api_route("/", methods=["GET", "HEAD"])
 async def serve_webapp():
     return FileResponse(WEB_DIR / "index.html")
@@ -318,12 +351,20 @@ async def telegram_webhook(
 @app.get("/api/intel/me")
 async def intel_me(user: dict[str, Any] = Depends(require_tg_user)):
     uid = int(user["id"])
+    is_own = uid == settings.owner_id
+    uv = await db.get_user_session(uid)
+    has_uv = bool(uv and uv.get("session_string"))
+    can_emp = (is_own and mtproto.enabled and not mtproto.owner_disabled) or has_uv
     return {
         "ok": True,
         "user": user,
         "is_admin": uid in settings.admin_ids,
-        "is_owner": uid == settings.owner_id,
-        "mtproto_enabled": mtproto.enabled,
+        "is_owner": is_own,
+        "mtproto_enabled": mtproto.enabled and not mtproto.owner_disabled,
+        "owner_disabled": mtproto.owner_disabled,
+        "has_user_vault": has_uv,
+        "can_use_empire": can_emp,
+        "api_configured": bool(settings.api_id and settings.api_hash),
         "bot_username": router.bot_username if router else "GalacticIntel_bot",
     }
 
@@ -502,18 +543,141 @@ async def admin_test_mtproto(_: dict[str, Any] = Depends(require_admin)):
     return {"ok": False, "message": "MTProto client failed to connect"}
 
 
-# ---------------- OWNER WHAT-I-OWN & LEFT CHANNELS VAULT ----------------
+# ---------------- STRING SESSION GENERATOR & MULTI-USER VAULT ----------------
+
+@app.get("/api/vault/status")
+async def vault_status(user: dict[str, Any] = Depends(require_tg_user)):
+    uid = int(user["id"])
+    uv = await db.get_user_session(uid)
+    safe_uv = (
+        {
+            "account_id": uv["account_id"],
+            "account_name": uv["account_name"],
+            "account_username": uv["account_username"],
+            "created_at": uv["created_at"],
+        }
+        if uv
+        else None
+    )
+    return {
+        "ok": True,
+        "has_user_vault": bool(uv),
+        "vault": safe_uv,
+        "is_owner": uid == settings.owner_id,
+        "owner_primary_active": bool(uid == settings.owner_id and mtproto.enabled and not mtproto.owner_disabled),
+        "owner_disabled": mtproto.owner_disabled,
+        "api_configured": bool(settings.api_id and settings.api_hash),
+    }
+
+
+@app.post("/api/vault/login/start")
+async def vault_login_start(req: VaultPhoneReq, user: dict[str, Any] = Depends(require_tg_user)):
+    return await mtproto.start_string_login(int(user["id"]), req.phone)
+
+
+@app.post("/api/vault/login/verify")
+async def vault_login_verify(req: VaultCodeReq, user: dict[str, Any] = Depends(require_tg_user)):
+    uid = int(user["id"])
+    res = await mtproto.verify_string_code(uid, req.code)
+    if res.get("ok") and res.get("session_string"):
+        acc = res["account"]
+        await db.save_user_session(uid, acc["id"], acc["full_name"], acc["username"], res["session_string"])
+        mtproto._user_vaults.pop(uid, None)
+    return res
+
+
+@app.post("/api/vault/login/2fa")
+async def vault_login_2fa(req: Vault2FAReq, user: dict[str, Any] = Depends(require_tg_user)):
+    uid = int(user["id"])
+    res = await mtproto.verify_string_2fa(uid, req.password)
+    if res.get("ok") and res.get("session_string"):
+        acc = res["account"]
+        await db.save_user_session(uid, acc["id"], acc["full_name"], acc["username"], res["session_string"])
+        mtproto._user_vaults.pop(uid, None)
+    return res
+
+
+@app.post("/api/vault/link")
+async def vault_link_existing(req: VaultLinkReq, user: dict[str, Any] = Depends(require_tg_user)):
+    uid = int(user["id"])
+    val = await mtproto.validate_session_string(req.session_string)
+    if not val.get("ok"):
+        return val
+    acc = val["account"]
+    await db.save_user_session(uid, acc["id"], acc["full_name"], acc["username"], req.session_string.strip())
+    mtproto._user_vaults.pop(uid, None)
+    return {"ok": True, "account": acc}
+
+
+@app.post("/api/vault/delete")
+async def vault_delete_self(req: VaultDeleteReq, user: dict[str, Any] = Depends(require_tg_user)):
+    uid = int(user["id"])
+    uv = await db.get_user_session(uid)
+    if not uv:
+        return {"ok": True, "deleted": False, "logged_out_telegram": False}
+    rev = await mtproto.revoke_and_clear_user_vault(uid, uv.get("session_string", ""), log_out_telegram=req.revoke_telegram)
+    await db.delete_user_session(uid)
+    return {"ok": True, "deleted": True, **rev}
+
+
+@app.get("/api/owner/vaults")
+async def owner_list_vaults(_: dict[str, Any] = Depends(require_owner)):
+    return {
+        "ok": True,
+        "owner_disabled": mtproto.owner_disabled,
+        "owner_has_env_string": bool(mtproto.session_string),
+        "vaults": await db.list_user_sessions_safe(),
+    }
+
+
+@app.post("/api/owner/vaults/kick")
+async def owner_kick_user_vault(req: OwnerKickVaultReq, _: dict[str, Any] = Depends(require_owner)):
+    uv = await db.get_user_session(req.target_user_id)
+    rev = await mtproto.revoke_and_clear_user_vault(
+        req.target_user_id, (uv or {}).get("session_string", ""), log_out_telegram=req.revoke_telegram
+    )
+    deleted = await db.delete_user_session(req.target_user_id)
+    return {"ok": True, "deleted": deleted, "target_user_id": req.target_user_id, **rev}
+
+
+@app.post("/api/owner/vaults/owner-leave")
+async def owner_leave_primary_vault(req: OwnerLeaveVaultReq, _: dict[str, Any] = Depends(require_owner)):
+    res = await mtproto.set_owner_vault_state(req.action)
+    await db.set_setting("OWNER_VAULT_DISABLED", "true" if res.get("owner_disabled") else "false")
+    return res
+
+
+# ---------------- WHAT-I-OWN & LEFT CHANNELS VAULT (OWNER OR USER STRING) ----------------
+
+async def _resolve_api_vault(user: dict[str, Any]) -> tuple[str, int, str]:
+    uid = int(user["id"])
+    if uid == settings.owner_id and mtproto.enabled and not mtproto.owner_disabled:
+        return "owner", uid, ""
+    uv = await db.get_user_session(uid)
+    if uv and uv.get("session_string"):
+        return "user", uid, uv["session_string"]
+    raise HTTPException(status_code=403, detail="Connect your String Session in Empire Vault first.")
+
 
 @app.get("/api/owner/whatiown")
-async def owner_whatiown(refresh: bool = Query(False), _: dict[str, Any] = Depends(require_owner)):
-    return await mtproto.scan_ownership(force=refresh)
+async def owner_whatiown(refresh: bool = Query(False), user: dict[str, Any] = Depends(require_tg_user)):
+    mode, uid, s_str = await _resolve_api_vault(user)
+    if mode == "owner":
+        return await mtproto.scan_ownership(force=refresh)
+    return await mtproto.scan_ownership_for_user(uid, s_str, force=refresh)
 
 
 @app.post("/api/owner/whatiown/takeout")
-async def owner_whatiown_takeout(_: dict[str, Any] = Depends(require_owner)):
-    return await mtproto.scan_left_channels_takeout()
+async def owner_whatiown_takeout(user: dict[str, Any] = Depends(require_tg_user)):
+    mode, uid, s_str = await _resolve_api_vault(user)
+    if mode == "owner":
+        return await mtproto.scan_left_channels_takeout()
+    return await mtproto.scan_left_channels_takeout_for_user(uid, s_str)
 
 
 @app.post("/api/owner/whatiown/rejoin")
-async def owner_whatiown_rejoin(req: RejoinReq, _: dict[str, Any] = Depends(require_owner)):
-    return await mtproto.rejoin_channel(req.chat_id)
+async def owner_whatiown_rejoin(req: RejoinReq, user: dict[str, Any] = Depends(require_tg_user)):
+    mode, uid, s_str = await _resolve_api_vault(user)
+    if mode == "owner":
+        return await mtproto.rejoin_channel(req.chat_id)
+    return await mtproto.rejoin_channel_for_user(uid, s_str, req.chat_id)
