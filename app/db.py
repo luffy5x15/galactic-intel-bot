@@ -284,7 +284,7 @@ class Database:
                     for stmt in SCHEMA_SQL_PG:
                         await conn.execute(stmt)
                     await conn.execute(
-                        "DELETE FROM entity_history WHERE field_name IN ('Status Badges', 'Profile Media') OR old_value IN ('Auto-Tracked', 'Passive Sighting')"
+                        "DELETE FROM entity_history WHERE field_name IN ('Status Badges', 'Profile Media') OR old_value IN ('Auto-Tracked', 'Passive Sighting') OR (detected_at < 1797553500 AND field_name IN ('Bio', 'Phone', 'Personal Channel', 'Extra Usernames', 'Profile Photo') AND (old_value IS NULL OR old_value = ''))"
                     )
                 await self._seed_defaults()
                 return
@@ -297,7 +297,7 @@ class Database:
         for stmt in SCHEMA_SQL_SQLITE:
             await self._sqlite.execute(stmt)
         await self._sqlite.execute(
-            "DELETE FROM entity_history WHERE field_name IN ('Status Badges', 'Profile Media') OR old_value IN ('Auto-Tracked', 'Passive Sighting')"
+            "DELETE FROM entity_history WHERE field_name IN ('Status Badges', 'Profile Media') OR old_value IN ('Auto-Tracked', 'Passive Sighting') OR (detected_at < 1797553500 AND field_name IN ('Bio', 'Phone', 'Personal Channel', 'Extra Usernames', 'Profile Photo') AND (old_value IS NULL OR old_value = ''))"
         )
         await self._sqlite.commit()
         await self._seed_defaults()

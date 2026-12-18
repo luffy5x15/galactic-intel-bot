@@ -501,17 +501,25 @@ def render_intel_rich_html(
         extra_blocks.append(f"<blockquote><b>📝 Bio / Description:</b><br>{_esc(intel['bio'][:600])}</blockquote>")
 
     if new_changes:
-        chg_lines = "<br>".join(
-            f"• <b>{_esc(c['field'])}</b>: <code>{_esc(c['old'] or '∅')}</code> ➔ <code>{_esc(c['new'] or '∅')}</code>"
-            for c in new_changes
-        )
-        extra_blocks.append(f"<blockquote expandable><b>🔔 New Changes Detected Now:</b><br>{chg_lines}</blockquote>")
+        clean_new = [c for c in new_changes if c.get("field") not in ("Status Badges", "Profile Media")]
+        if clean_new:
+            chg_lines = "<br>".join(
+                f"• <b>{_esc(c['field'])}</b>: <code>{_esc(c['old'] or '∅')}</code> ➔ <code>{_esc(c['new'] or '∅')}</code>"
+                for c in clean_new
+            )
+            extra_blocks.append(f"<blockquote expandable><b>🔔 New Changes Detected Now:</b><br>{chg_lines}</blockquote>")
     elif history:
-        h_lines = "<br>".join(
-            f"• [{_short_ts(h.get('detected_at'))}] <b>{_esc(h['field_name'])}</b>: <code>{_esc(h.get('old_value') or '∅')}</code> ➔ <code>{_esc(h.get('new_value') or '∅')}</code>"
-            for h in history[:5]
-        )
-        extra_blocks.append(f"<blockquote expandable><b>🕰️ Recent History ({len(history)} recorded):</b><br>{h_lines}</blockquote>")
+        clean_h = [
+            h for h in history
+            if h.get("field_name") not in ("Status Badges", "Profile Media")
+            and h.get("old_value") not in ("Auto-Tracked", "Passive Sighting")
+        ]
+        if clean_h:
+            h_lines = "<br>".join(
+                f"• [{_short_ts(h.get('detected_at'))}] <b>{_esc(h['field_name'])}</b>: <code>{_esc(h.get('old_value') or '∅')}</code> ➔ <code>{_esc(h.get('new_value') or '∅')}</code>"
+                for h in clean_h[:5]
+            )
+            extra_blocks.append(f"<blockquote expandable><b>🕰️ Recent History ({len(clean_h)} recorded):</b><br>{h_lines}</blockquote>")
 
     footer = f"<footer>🌌 @{_esc(bot_username)} · Galactic Intelligence Engine</footer>"
     return f"{header}{status_line}{tbl1}{tbl2}{tbl3}{tbl4}{''.join(extra_blocks)}{footer}"

@@ -37,6 +37,78 @@ ACCENT_COLORS = {
     13: "Magenta", 14: "Ruby", 15: "Gold", 16: "Lavender", 17: "Mint", 18: "Sky", 19: "Rose",
 }
 
+CHANNEL_ID_AGE_POINTS: list[tuple[int, int]] = [
+    (1_005_640_892, 1442801664),   # Sep 2015 (@telegram)
+    (1_172_107_443, 1601577338),   # Oct 2020
+    (1_186_745_542, 1622994956),   # Jun 2021
+    (1_593_947_578, 1629797348),   # Aug 2021
+    (1_915_266_792, 1684756955),   # May-Sep 2023 (partitions)
+    (1_980_000_000, 1696612215),   # Oct 2023
+    (2_390_224_052, 1734982688),   # Dec 2024
+    (2_496_288_922, 1737546418),   # Jan 2025
+    (2_787_890_305, 1749393878),   # Jun 2025
+    (3_060_431_631, 1756660000),   # Aug 2025
+    (3_345_076_211, 1765115836),   # Dec 2025
+    (3_812_140_702, 1772314490),   # Feb 2026
+    (4_297_801_990, 1780414839),   # Jun 2026
+    (4_430_870_954, 1791363604),   # Oct 2026
+    (5_781_300_809, 1797151627),   # Dec 2026
+    (5_923_344_193, 1797354864),   # Mid Dec 2026
+]
+
+
+def estimate_channel_creation(peer_id: int) -> tuple[int, str]:
+    """Estimate channel/supergroup creation date from calibrated MTProto peer_id."""
+    cid = abs(int(str(peer_id).replace("-100", "")))
+    if cid <= CHANNEL_ID_AGE_POINTS[0][0]:
+        ts = CHANNEL_ID_AGE_POINTS[0][1]
+    elif cid >= CHANNEL_ID_AGE_POINTS[-1][0]:
+        ts = min(int(time.time()), CHANNEL_ID_AGE_POINTS[-1][1])
+    else:
+        ts = CHANNEL_ID_AGE_POINTS[-1][1]
+        for (id1, t1), (id2, t2) in zip(CHANNEL_ID_AGE_POINTS, CHANNEL_ID_AGE_POINTS[1:]):
+            if id1 <= cid <= id2:
+                ratio = (cid - id1) / max(1, id2 - id1)
+                ts = int(t1 + ratio * (t2 - t1))
+                break
+    return ts, datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%d %b %Y")
+
+
+def resolve_true_channel_creation(
+    peer_id: int,
+    raw_ch_date: int | None,
+    first_msg_id: int | None = None,
+    first_msg_ts: int | None = None,
+    is_create_service: bool = False,
+) -> tuple[int | None, str | None, bool]:
+    """
+    Resolve actual channel/supergroup creation date instead of Telegram's join-date `Channel.date`.
+    Prefers msg #1 / ChannelCreate service message, or calibrated peer_id estimate when `ch.date` is much newer.
+    """
+    est_ts, est_str = estimate_channel_creation(peer_id)
+    fmt = lambda ts: datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%d %b %Y, %I:%M %p UTC")
+
+    if first_msg_ts and (is_create_service or (first_msg_id is not None and first_msg_id <= 3)):
+        true_ts = first_msg_ts
+        if raw_ch_date and raw_ch_date < first_msg_ts and abs(raw_ch_date - est_ts) <= 120 * 86400:
+            true_ts = raw_ch_date
+        return true_ts, fmt(true_ts), True
+
+    if first_msg_ts:
+        cand = min(first_msg_ts, raw_ch_date) if raw_ch_date else first_msg_ts
+        if (cand - est_ts) > 90 * 86400:
+            return est_ts, f"{est_str} (Est.)", False
+        exact_flag = bool(raw_ch_date and cand == raw_ch_date)
+        label = fmt(cand) if exact_flag else f"{datetime.fromtimestamp(cand, tz=timezone.utc).strftime('%d %b %Y')} (1st Visible Post)"
+        return cand, label, exact_flag
+
+    if raw_ch_date:
+        if (raw_ch_date - est_ts) > 90 * 86400:
+            return est_ts, f"{est_str} (Est.)", False
+        return raw_ch_date, fmt(raw_ch_date), True
+
+    return est_ts, f"{est_str} (Est.)", False
+
 
 def decode_bot_file_id_dc(file_id: str | None) -> int | None:
     """Decode Datacenter ID (1..5) directly from a Telegram Bot API file_id."""
@@ -689,7 +761,17 @@ class MtprotoBridge:
         }
 
     async def _inspect_channel(self, client: Client, peer: Any) -> dict[str, Any]:
-        full = await client.invoke(raw.functions.channels.GetFullChannel(channel=peer))
+        full, hist_res = await asyncio.gather(
+            client.invoke(raw.functions.channels.GetFullChannel(channel=peer)),
+            client.invoke(
+                raw.functions.messages.GetHistory(
+                    peer=peer, offset_id=1, offset_date=0, add_offset=-5, limit=5, max_id=0, min_id=0, hash=0
+                )
+            ),
+            return_exceptions=True,
+        )
+        if isinstance(full, Exception):
+            raise full
         ch = full.chats[0]
         fc = full.full_chat
         chat_id = int(f"-100{ch.id}")
@@ -716,8 +798,25 @@ class MtprotoBridge:
         else:
             pfp_count = 0
 
-        cdate = getattr(ch, "date", None)
-        created_iso = datetime.fromtimestamp(cdate, tz=timezone.utc).strftime("%d %b %Y, %I:%M %p UTC") if cdate else None
+        first_msg_id: int | None = None
+        first_msg_ts: int | None = None
+        is_create_srv = False
+        if not isinstance(hist_res, Exception):
+            msgs = [m for m in (getattr(hist_res, "messages", None) or []) if getattr(m, "id", None)]
+            if msgs:
+                earliest = min(msgs, key=lambda m: int(m.id))
+                first_msg_id = int(earliest.id)
+                first_msg_ts = int(getattr(earliest, "date", 0) or 0) or None
+                act_name = type(getattr(earliest, "action", None)).__name__
+                is_create_srv = act_name in ("MessageActionChannelCreate", "MessageActionChatMigrateTo")
+
+        cdate, created_iso, created_exact = resolve_true_channel_creation(
+            ch.id,
+            getattr(ch, "date", None),
+            first_msg_id=first_msg_id,
+            first_msg_ts=first_msg_ts,
+            is_create_service=is_create_srv,
+        )
 
         color_obj = getattr(ch, "color", None)
         accent = _extract_peer_color(color_obj)
@@ -785,7 +884,7 @@ class MtprotoBridge:
             "region": DC_REGION_SHORT.get(dc_id, "Unknown"),
             "created_ts": cdate,
             "created_str": created_iso,
-            "created_exact": True,
+            "created_exact": created_exact,
             "members_count": int(getattr(fc, "participants_count", 0) or getattr(ch, "participants_count", 0) or 0),
             "online_count": int(getattr(fc, "online_count", 0) or 0),
             "admins_count": int(getattr(fc, "admins_count", 0) or 0),

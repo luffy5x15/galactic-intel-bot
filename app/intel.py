@@ -6,7 +6,7 @@ from typing import Any
 
 from app.bot_api import BotApiClient
 from app.db import Database
-from app.mtproto import DC_REGION_SHORT, DC_REGIONS, MtprotoBridge, decode_bot_file_id_dc
+from app.mtproto import DC_REGION_SHORT, DC_REGIONS, MtprotoBridge, decode_bot_file_id_dc, estimate_channel_creation
 
 # Calibrated Telegram User ID -> Unix timestamp milestones (Est.)
 ID_AGE_POINTS: list[tuple[int, int]] = [
@@ -411,6 +411,11 @@ class IntelligenceService:
         etype = intel.get("entity_type")
         if etype in ("user", "bot") and intel.get("entity_id") and not intel.get("created_ts"):
             cts, cstr = estimate_user_creation(intel["entity_id"])
+            intel["created_ts"] = cts
+            intel["created_str"] = f"{cstr} (Est.)"
+            intel["created_exact"] = False
+        elif etype in ("channel", "supergroup", "forum", "group") and not intel.get("created_ts") and intel.get("peer_id"):
+            cts, cstr = estimate_channel_creation(intel["peer_id"])
             intel["created_ts"] = cts
             intel["created_str"] = f"{cstr} (Est.)"
             intel["created_exact"] = False

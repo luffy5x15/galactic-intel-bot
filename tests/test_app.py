@@ -618,6 +618,26 @@ def run_tests():
                 assert re["owner_disabled"] is False and app_main.mtproto.owner_disabled is False
             finally:
                 app_main.mtproto.scan_ownership_for_user = orig_user_own
+
+            # 17. True Channel Creation Date (beat join-date Channel.date) + Pre-fix Bio noise cleanup
+            from app.mtproto import resolve_true_channel_creation
+            ts_op, str_op, ex_op = resolve_true_channel_creation(1961808064, 1790736736, first_msg_id=1, first_msg_ts=1684756955)
+            assert ts_op == 1684756955 and "22 May 2023" in str_op and ex_op is True
+            ts_wiped, str_wiped, ex_wiped = resolve_true_channel_creation(1961808064, 1790736736, first_msg_id=900, first_msg_ts=1750000000)
+            assert "2023" in str_wiped and "2026" not in str_wiped and ex_wiped is False
+            ts_el, str_el, ex_el = resolve_true_channel_creation(3345076211, 1765115836, first_msg_id=1, first_msg_ts=1765115836)
+            assert ts_el == 1765115836 and "07 Dec 2025" in str_el and ex_el is True
+
+            async def _check_hist_cleanup():
+                await app_main.db._exec(
+                    "INSERT INTO entity_history (entity_key, entity_id, field_name, old_value, new_value, detected_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    "channel:-1001961808064", -1001961808064, "Bio", "", "Fake initial bio", 1797552391.9,
+                )
+                await app_main.db.close()
+                await app_main.db.init()
+                rows = await app_main.db.get_history(entity_id=-1001961808064)
+                assert rows == [], f"Expected bogus pre-fix Bio diff deleted, got {rows}"
+            _aio.run(_check_hist_cleanup())
         finally:
             app_main.bot_api.call = orig_call
             app_main.bot_api.download_file_by_id = orig_dl
