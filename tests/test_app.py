@@ -509,6 +509,42 @@ def run_tests():
                 "kicked_count": 14,
             })
             assert "Lvl 6" in ch_rich and "31 boosts" in ch_rich and "14" in ch_rich
+
+            # 13. Clean Trust Score on normal public channel + zero fake Passive->Full history diffs + merged archive SangMata UI
+            from app.intel import compute_risk_score
+            from app.renderers import render_history_rich_html
+            ch_rk = compute_risk_score({"entity_type": "channel", "username": "Manga_Galactic", "pfp_count": 1})
+            assert ch_rk["score"] >= 65 and ch_rk["label"] in ("Clean", "High Trust"), ch_rk
+
+            import asyncio as _aio
+            async def _check_no_fake_diff():
+                await app_main.db.record_passive_observation(-100777888, "channel", "Manga Galactic", "Manga_Galactic")
+                snap_res = await app_main.db.save_snapshot_and_track_history({
+                    "entity_type": "channel",
+                    "entity_id": -100777888,
+                    "full_name": "Manga Galactic",
+                    "title": "Manga Galactic",
+                    "username": "Manga_Galactic",
+                    "bio": "All your favourite mangas",
+                    "badges": ["Public"],
+                    "pfp_count": 1,
+                    "source": "Bot API + MTProto",
+                })
+                assert snap_res["new_changes"] == [], f"Unexpected noisy diff: {snap_res['new_changes']}"
+            _aio.run(_check_no_fake_diff())
+
+            hist_merged, _ = render_history_rich_html(
+                "ORISS",
+                8992881282,
+                [{"field_name": "Status Badges", "old_value": "Passive Sighting", "new_value": "Standard", "detected_at": 1797550000}],
+                archive_mentions=[
+                    {"field": "Past Name", "value": "FOUNDER ROHAR PAY", "date": 1789043099, "chat": "@SangMata_BOT"},
+                    {"field": "Past @Handle", "value": "@FounderRoharPay", "date": 1789043099, "chat": "@SangMata_BOT"},
+                ],
+                current_username="RealOriss",
+            )
+            assert "Status Badges" not in hist_merged and "Passive Sighting" not in hist_merged
+            assert "FOUNDER ROHAR PAY" in hist_merged and "@FounderRoharPay" in hist_merged
         finally:
             app_main.bot_api.call = orig_call
             app_main.bot_api.download_file_by_id = orig_dl

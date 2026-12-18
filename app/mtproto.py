@@ -925,7 +925,7 @@ class MtprotoBridge:
             if len(row) >= 4 and row[3]
         ]
 
-    async def search_archive_mentions(self, entity_id: int | str, known_usernames: list[str] | None = None, deep: bool = False) -> list[dict[str, Any]]:
+    async def search_archive_mentions(self, entity_id: int | str, known_usernames: list[str] | None = None, deep: bool = False, force_refresh: bool = False) -> list[dict[str, Any]]:
         """Zero-quota paginated scan of Userbot's own Telegram dialogs & bot archives for frozen past records."""
         import re
         try:
@@ -933,7 +933,7 @@ class MtprotoBridge:
         except Exception:
             return []
         hit = self._archive_cache.get(eid_int)
-        if not deep and hit and (time.time() - hit[0]) < 180.0:
+        if not deep and not force_refresh and hit and (time.time() - hit[0]) < 180.0:
             return hit[1]
         client = await self._ensure_client()
         if not client:
@@ -960,9 +960,10 @@ class MtprotoBridge:
             if not txt:
                 return
             src_handle = src_name.lstrip("@").lower()
+            is_known_bot = src_handle in bot_handles
             # Reject multi-user admin rosters / bulk member lists to avoid attributing other users' names/handles!
             id_nums = set(re.findall(r"(?<!\d)\d{7,15}(?!\d)", txt))
-            if len(id_nums) > 1:
+            if len(id_nums) > 1 and not is_known_bot:
                 return
             # Strip Bio / Description section so linked channels in Bio aren't treated as user's own @username
             head_txt = re.split(r"\n\s*(?:Bio|Description|About)\s*[:\-]", txt, maxsplit=1, flags=re.IGNORECASE)[0]
@@ -982,7 +983,7 @@ class MtprotoBridge:
                     continue
                 bm = re.match(r"^(?:\d{1,3}\.\s*|•\s*)?\[([^\]]{4,25})\]\s*(.+)$", ln)
                 if bm:
-                    dt_str, val_raw = bm.group(1), bm.group(2).strip(" •|:-")
+                    dt_str, val_raw = bm.group(1), bm.group(2).strip(" •|:")
                     vl = val_raw.lstrip("@").lower()
                     if vl and vl not in bot_handles and vl != src_handle and vl not in ("(empty)", "empty", "none", "(none)", "unknown", "(no username)", "-"):
                         ftype = sec or ("Past @Handle" if val_raw.startswith("@") else "Past Name")
@@ -1079,23 +1080,30 @@ class MtprotoBridge:
             if len(results) >= 12 or len(msgs) < 30:
                 break
 
-        # 2. On Deep Scan, also check existing Info/SangMata bot DMs for inline tg://user?id= links (zero bot quota!)
-        if deep and len(results) < 8:
+        # 2. Check existing Info/SangMata bot DMs for inline tg://user?id= links & full SangMata blocks (zero quota!)
+        if deep or len(results) < 5:
             try:
+                bot_chats = []
                 async for d in client.get_dialogs(limit=80):
                     c = getattr(d, "chat", None)
                     un_d = (getattr(c, "username", "") or "").lower()
                     if not un_d or un_d == "galacticintel_bot":
                         continue
-                    if not any(k in un_d for k in ("sangmata", "teleinfo", "usinfo", "creation", "funstat", "username_to_id")):
-                        continue
-                    async for msg_h in client.get_chat_history(c.id, limit=30):
+                    if any(k in un_d for k in ("sangmata", "teleinfo", "usinfo", "creation", "funstat", "username_to_id")):
+                        bot_chats.append((c.id, un_d))
+
+                async def _scan_bot_dm(cid_b: int, un_b: str) -> None:
+                    lim_b = 50 if deep else 25
+                    async for msg_h in client.get_chat_history(cid_b, limit=lim_b):
                         mtxt = getattr(msg_h, "text", None) or getattr(msg_h, "caption", None) or ""
                         ents = getattr(msg_h, "entities", None) or getattr(msg_h, "caption_entities", None) or []
                         has_mention_id = any(getattr(getattr(e, "user", None), "id", None) == eid_int for e in ents)
                         if str(eid_int) in mtxt or has_mention_id:
                             dts = int(msg_h.date.timestamp()) if getattr(msg_h, "date", None) else 0
-                            _parse_msg_text(mtxt, dts, f"@{un_d}")
+                            _parse_msg_text(mtxt, dts, f"@{un_b}")
+
+                if bot_chats:
+                    await asyncio.gather(*(_scan_bot_dm(cid_b, un_b) for cid_b, un_b in bot_chats[:6]), return_exceptions=True)
             except Exception:
                 pass
 

@@ -11,6 +11,7 @@ from app.intel import IntelligenceService, build_entity_vcard, lookup_phone_meta
 from app.mtproto import DC_REGIONS, DC_REGION_SHORT, MtprotoBridge, decode_bot_file_id_dc
 from app.renderers import (
     _esc,
+    _short_ts,
     build_history_inline_markup,
     build_intel_inline_markup,
     build_ownership_picker_keyboard,
@@ -783,11 +784,11 @@ class BotRouter:
             self.db.is_watched(entity_id=eid_int),
             self.db.find_collisions(eid_int, data.get("all_usernames"), data.get("full_name") or ""),
             (
-                self.mtproto.search_archive_mentions(eid_int, data.get("all_usernames"), deep=True)
+                self.mtproto.search_archive_mentions(eid_int, data.get("all_usernames"), deep=True, force_refresh=True)
                 if deep and self.mtproto.enabled and eid_int
                 else (
-                    asyncio.wait_for(self.mtproto.search_archive_mentions(eid_int, data.get("all_usernames"), deep=False), timeout=1.5)
-                    if self.mtproto.enabled and eid_int and (focus != "all" or not (hist or []))
+                    asyncio.wait_for(self.mtproto.search_archive_mentions(eid_int, data.get("all_usernames"), deep=False, force_refresh=bool(edit_msg_id)), timeout=1.6)
+                    if self.mtproto.enabled and eid_int
                     else asyncio.sleep(0, result=[])
                 )
             ),
@@ -894,6 +895,7 @@ class BotRouter:
             badges.append("Bot")
         return {
             "source": "Telegram Message Context",
+            "is_partial": True,
             "entity_type": "bot" if is_bot else "user",
             "entity_id": uid,
             "peer_id": uid,
@@ -922,13 +924,13 @@ class BotRouter:
             return str(su.get("username") or su["id"]), self._hint_from_tg_user(su)
         if fo.get("chat"):
             ch = fo["chat"]
-            return str(ch.get("username") or ch["id"]), {"entity_type": ch.get("type", "group"), "entity_id": ch["id"], "full_name": ch.get("title", "Chat"), "title": ch.get("title", "Chat"), "username": ch.get("username")}
+            return str(ch.get("username") or ch["id"]), {"is_partial": True, "entity_type": ch.get("type", "group"), "entity_id": ch["id"], "full_name": ch.get("title", "Chat"), "title": ch.get("title", "Chat"), "username": ch.get("username")}
         if fo.get("sender_chat"):
             sc = fo["sender_chat"]
-            return str(sc.get("username") or sc["id"]), {"entity_type": sc.get("type", "channel"), "entity_id": sc["id"], "full_name": sc.get("title", "Channel"), "title": sc.get("title", "Channel"), "username": sc.get("username")}
+            return str(sc.get("username") or sc["id"]), {"is_partial": True, "entity_type": sc.get("type", "channel"), "entity_id": sc["id"], "full_name": sc.get("title", "Channel"), "title": sc.get("title", "Channel"), "username": sc.get("username")}
         if rep.get("sender_chat"):
             sc = rep["sender_chat"]
-            return str(sc.get("username") or sc["id"]), {"entity_type": sc.get("type", "channel"), "entity_id": sc["id"], "full_name": sc.get("title", "Chat"), "title": sc.get("title", "Chat"), "username": sc.get("username")}
+            return str(sc.get("username") or sc["id"]), {"is_partial": True, "entity_type": sc.get("type", "channel"), "entity_id": sc["id"], "full_name": sc.get("title", "Chat"), "title": sc.get("title", "Chat"), "username": sc.get("username")}
         if rep.get("from"):
             fu = rep["from"]
             return str(fu.get("username") or fu["id"]), self._hint_from_tg_user(fu)
@@ -945,28 +947,29 @@ class BotRouter:
             ch = fo.get("chat") or fo.get("sender_chat") or {}
             if ch.get("id"):
                 t_q = ch.get("username") or ch["id"]
-                hint = {"entity_type": ch.get("type", ftype), "entity_id": ch["id"], "full_name": ch.get("title", "Channel"), "title": ch.get("title", "Channel"), "username": ch.get("username")}
+                hint = {"is_partial": True, "entity_type": ch.get("type", ftype), "entity_id": ch["id"], "full_name": ch.get("title", "Channel"), "title": ch.get("title", "Channel"), "username": ch.get("username")}
                 res = await self.intel.lookup(t_q, actor_id=actor_id, fallback_hint=hint)
                 await self._send_intel_card(chat_id, res, reply_to_id=msg_id)
         elif ftype == "hidden_user":
             name = fo.get("sender_user_name", "Hidden User")
-            dt = fo.get("date")
+            dt_str = _short_ts(fo.get("date"))
             extra_rows = ""
             if via_bot and via_bot.get("id"):
-                extra_rows += f"<tr><th>🤖 Via Inline Bot</th><td>@{_esc(via_bot.get('username') or 'bot')} (<code>{via_bot['id']}</code>)</td></tr>"
+                extra_rows += f"<tr><td><b>🤖 Inline Bot</b></td><td>@{_esc(via_bot.get('username') or 'bot')} (<code>{via_bot['id']}</code>)</td></tr>"
             if sticker and sticker.get("set_name"):
                 ss = _esc(sticker["set_name"])
-                extra_rows += f'<tr><th>🎭 Sticker Pack</th><td><a href="https://t.me/addstickers/{ss}">{ss}</a></td></tr>'
+                extra_rows += f'<tr><td><b>🎭 Sticker Pack</b></td><td><a href="https://t.me/addstickers/{ss}">{ss}</a></td></tr>'
             possible = await self.db.list_snapshots(q=name, limit=3) if len(name) >= 3 else []
             if possible:
                 cand_txt = "<br>".join(f"<code>{p.get('entity_id')}</code> — {_esc(p.get('title'))}" for p in possible[:3])
-                extra_rows += f"<tr><th>🔎 Archive Name Matches</th><td>{cand_txt}<br><small><i>Unverified display-name match</i></small></td></tr>"
+                extra_rows += f"<tr><td><b>🔎 Name Matches</b></td><td>{cand_txt}<br><small><i>Unverified display-name match</i></small></td></tr>"
             rich = (
-                f"<h3>🔒 Forwarded Message — Hidden Identity</h3>"
+                f"<h3>🔒 Forwarded Message — Private Sender</h3>"
                 f"<table bordered striped compact>"
-                f"<tr><th>Display Name</th><td>{_esc(name)}</td></tr>"
-                f"<tr><th>Privacy</th><td>User enabled <b>Private Forwards</b> — Telegram hides their numeric User ID.</td></tr>"
-                f"<tr><th>Original Date</th><td><code>{dt}</code></td></tr>{extra_rows}"
+                f"<tr><th>Field</th><th>Details</th></tr>"
+                f"<tr><td><b>👤 Display Name</b></td><td>{_esc(name)}</td></tr>"
+                f"<tr><td><b>🛡️ Privacy Mode</b></td><td>User enabled <b>Private Forwards</b> — Telegram hides their numeric ID.</td></tr>"
+                f"<tr><td><b>🕒 Sent (UTC)</b></td><td><code>{dt_str}</code></td></tr>{extra_rows}"
                 f"</table>"
             )
             await self.bot_api.send_rich_message(chat_id, rich, f"🔒 <b>Hidden Forward:</b> {_esc(name)}", reply_to_message_id=msg_id)

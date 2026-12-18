@@ -207,7 +207,7 @@ def parse_target(raw_input: str) -> dict[str, Any]:
 
 
 def compute_risk_score(intel: dict[str, Any]) -> dict[str, Any]:
-    score = 62
+    score = 72
     signals: list[str] = []
 
     if intel.get("is_scam"):
@@ -224,41 +224,53 @@ def compute_risk_score(intel: dict[str, Any]) -> dict[str, Any]:
         signals.append("👻 Deleted Account (-40)")
 
     if intel.get("is_verified"):
-        score += 22
-        signals.append("✅ Official Verified (+22)")
+        score += 18
+        signals.append("✅ Official Verified (+18)")
     if intel.get("is_premium"):
         score += 10
         signals.append("⭐ Telegram Premium (+10)")
+    if intel.get("username"):
+        score += 3
+        signals.append("🔗 Public @Username (+3)")
+    if (intel.get("rating_level") or 0) >= 1:
+        score += 5
+        signals.append(f"🌟 Stars Rating Lvl {intel['rating_level']} (+5)")
+    if (intel.get("boost_level") or 0) >= 1:
+        score += 5
+        signals.append(f"⚡ Channel Boost Lvl {intel['boost_level']} (+5)")
 
     extra_unames = len(intel.get("all_usernames") or [])
     if extra_unames > 1:
-        score += 8
-        signals.append(f"💎 Collectible Usernames x{extra_unames} (+8)")
+        score += 6
+        signals.append(f"💎 Collectible Usernames x{extra_unames} (+6)")
 
     created_ts = intel.get("created_ts")
     if created_ts:
         age_days = max(0, (time.time() - created_ts) / 86400)
         if age_days >= 1095:
-            score += 15
-            signals.append("🗓️ Mature Account >3 yrs (+15)")
+            score += 12
+            signals.append("🗓️ Mature Account >3 yrs (+12)")
         elif age_days >= 365:
-            score += 8
-            signals.append("🗓️ Established >1 yr (+8)")
+            score += 6
+            signals.append("🗓️ Established >1 yr (+6)")
         elif age_days < 30:
-            score -= 15
-            signals.append("🆕 Brand New <30 days (-15)")
+            score -= 18
+            signals.append("🆕 Brand New <30 days (-18)")
 
     pfp_count = int(intel.get("pfp_count") or 0)
     if pfp_count >= 2:
         score += 6
         signals.append(f"🖼️ {pfp_count} Profile Media (+6)")
+    elif pfp_count == 1:
+        score += 3
+        signals.append("🖼️ Profile Photo Present (+3)")
     elif pfp_count == 0 and intel.get("entity_type") == "user":
         score -= 8
         signals.append("⬜ No Profile Photo (-8)")
 
-    if not intel.get("username") and intel.get("entity_type") in ("user", "channel", "supergroup"):
-        score -= 5
-        signals.append("🔗 No Public Username (-5)")
+    if not intel.get("username") and intel.get("entity_type") == "user":
+        score -= 3
+        signals.append("🔗 No Public Username (-3)")
 
     if (intel.get("common_chats_count") or 0) > 0:
         score += 4
@@ -268,17 +280,19 @@ def compute_risk_score(intel: dict[str, Any]) -> dict[str, Any]:
         signals.append("🛡️ Private Forwards Enabled")
 
     score = max(0, min(100, score))
-    if score >= 85:
+    if score >= 88:
         label, emoji = "High Trust", "🟢"
     elif score >= 65:
-        label, emoji = "Clean / Normal", "✅"
+        label, emoji = "Clean", "✅"
     elif score >= 45:
-        label, emoji = "Moderate / Neutral", "🟡"
+        label, emoji = "Caution", "🟡"
     elif score >= 25:
         label, emoji = "Elevated Caution", "🟠"
     else:
         label, emoji = "High Risk / Flagged", "🔴"
 
+    if not signals:
+        signals.append("Standard clean account baseline")
     return {"score": score, "label": label, "emoji": emoji, "signals": signals}
 
 

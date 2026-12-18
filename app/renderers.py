@@ -10,7 +10,7 @@ def _esc(val: Any) -> str:
 def _short_ts(ts: float | int | None) -> str:
     if not ts:
         return "—"
-    return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%d %b %y %H:%M UTC")
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%d %b %y %H:%M")
 
 
 def build_peer_picker_keyboard(public_url: str = "") -> dict[str, Any]:
@@ -484,12 +484,14 @@ def render_intel_rich_html(
 
     tbl1 = f"<table bordered striped compact><caption>🪪 Identity &amp; Status</caption><tr><th>Field</th><th>Value</th></tr>{''.join(id_rows)}</table>"
     tbl2 = f"<table bordered striped compact><caption>🌍 Datacenter &amp; Timeline</caption><tr><th>Metric</th><th>Telemetry</th></tr>{''.join(net_rows)}</table>"
+    cap3 = "⭐ Level, Economy &amp; Gifts" if etype in ("user", "bot") else "⚡ Boosts, Links &amp; Governance"
+    cap4 = "🎨 Appearance &amp; Privacy" if etype in ("user", "bot") else "🎨 Appearance &amp; Moderation"
     tbl3 = (
-        f"<table bordered striped compact><caption>⭐ Level, Economy &amp; Activity</caption><tr><th>Signal</th><th>Details</th></tr>{''.join(prof_rows)}</table>"
+        f"<table bordered striped compact><caption>{cap3}</caption><tr><th>Signal</th><th>Details</th></tr>{''.join(prof_rows)}</table>"
         if prof_rows else ""
     )
     tbl4 = (
-        f"<table bordered striped compact><caption>🎨 Appearance &amp; Privacy</caption><tr><th>Property</th><th>State</th></tr>{''.join(pref_rows)}</table>"
+        f"<table bordered striped compact><caption>{cap4}</caption><tr><th>Property</th><th>State</th></tr>{''.join(pref_rows)}</table>"
         if pref_rows else ""
     )
 
@@ -585,6 +587,12 @@ def render_intel_compact_html(intel: dict[str, Any], bot_username: str = "Galact
 
 def render_compare_rich_html(cmp_data: dict[str, Any], bot_username: str = "GalacticIntel_bot") -> tuple[str, str]:
     a, b, s = cmp_data["a"], cmp_data["b"], cmp_data["summary"]
+    def _lvl(x: dict[str, Any]) -> str:
+        if x.get("rating_level") is not None:
+            return f"⭐ Lvl {x['rating_level']}"
+        if x.get("boost_level"):
+            return f"⚡ Boost Lvl {x['boost_level']}"
+        return "—"
     rows = "".join([
         f"<tr><td><b>Name</b></td><td>{_esc(a['full_name'])}</td><td>{_esc(b['full_name'])}</td></tr>",
         f"<tr><td><b>ID</b></td><td><code>{_esc(a.get('entity_id'))}</code></td><td><code>{_esc(b.get('entity_id'))}</code></td></tr>",
@@ -593,7 +601,8 @@ def render_compare_rich_html(cmp_data: dict[str, Any], bot_username: str = "Gala
         f"<tr><td><b>DC</b></td><td>DC {_esc(a.get('dc_id') or '?')}</td><td>DC {_esc(b.get('dc_id') or '?')}</td></tr>",
         f"<tr><td><b>Age</b></td><td>{_esc(a.get('age_str') or '?')}</td><td>{_esc(b.get('age_str') or '?')}</td></tr>",
         f"<tr><td><b>Trust Score</b></td><td>{_esc(a['risk']['emoji'])} {a['risk']['score']}/100</td><td>{_esc(b['risk']['emoji'])} {b['risk']['score']}/100</td></tr>",
-        f"<tr><td><b>PFPs</b></td><td>{a.get('pfp_count', 0)}</td><td>{b.get('pfp_count', 0)}</td></tr>",
+        f"<tr><td><b>Level</b></td><td>{_lvl(a)}</td><td>{_lvl(b)}</td></tr>",
+        f"<tr><td><b>Gifts / PFPs</b></td><td>{a.get('stargifts_count', 0)} 🎁 · {a.get('pfp_count', 0)} 🖼️</td><td>{b.get('stargifts_count', 0)} 🎁 · {b.get('pfp_count', 0)} 🖼️</td></tr>",
     ])
     rich = (
         f"<h3>⚖️ Galactic Side-by-Side Comparison</h3>"
@@ -625,87 +634,122 @@ def render_history_rich_html(
     collisions: list[dict[str, Any]] | None = None,
     focus: str = "all",
 ) -> tuple[str, str]:
-    name_events = [h for h in history if h.get("field_name") in ("Name", "full_name", "First Name")]
-    user_events = [h for h in history if h.get("field_name") in ("Username", "username", "Extra Usernames")]
-    other_events = [h for h in history if h not in name_events and h not in user_events]
+    clean_hist = [
+        h for h in history
+        if h.get("field_name") not in ("Status Badges", "Profile Media")
+        and h.get("old_value") not in ("Auto-Tracked", "Passive Sighting")
+    ]
+    name_events = [h for h in clean_hist if h.get("field_name") in ("Name", "full_name", "First Name")]
+    user_events = [h for h in clean_hist if h.get("field_name") in ("Username", "username", "Extra Usernames")]
+    other_events = [h for h in clean_hist if h not in name_events and h not in user_events]
 
     fs_unix = int(first_seen_ts) if first_seen_ts else int(datetime.now(timezone.utc).timestamp())
     watch_badge = "🟢 Active" if is_watched else "⚪ Off"
     summary_line = (
-        f"<p>🆔 <code>{_esc(eid)}</code> · 👁️ Tracked Since: <code>{_short_ts(fs_unix)}</code>"
-        f" · 🔎 Checks: <code>{lookup_count}</code> · 📡 <b>Watch:</b> {watch_badge}</p>"
+        f"<p>🆔 <code>{_esc(eid)}</code> · 👁️ Tracked: <code>{_short_ts(fs_unix)}</code>"
+        f" · 🔎 Checks: <code>{lookup_count}</code> · 📡 {watch_badge}</p>"
     )
 
-    # 1. Name History Table (Rich HTML — no <tg-time> since Bot API sendRichMessage rejects custom date tags!)
-    name_rows = []
-    for idx, h in enumerate(name_events[:12], 1):
+    arch_list = archive_mentions or []
+    arch_names = [a for a in arch_list if "name" in str(a.get("field", "")).lower()]
+    arch_handles = [a for a in arch_list if "handle" in str(a.get("field", "")).lower()]
+    arch_other = [a for a in arch_list if a not in arch_names and a not in arch_handles]
+
+    # 1. Unified SangMata+ Name History (merges live diffs + archive recoveries newest-first!)
+    name_entries: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for h in name_events:
         ts = int(h.get("detected_at") or fs_unix)
-        name_rows.append(
-            f'<tr><td><code>#{idx}</code></td><td><code>{_short_ts(ts)}</code></td>'
-            f'<td>{_esc(h.get("old_value") or "∅")} ➔ <b>{_esc(h.get("new_value") or "∅")}</b></td></tr>'
-        )
-    earliest_name = name_events[-1].get("old_value") if name_events and name_events[-1].get("old_value") else title
-    name_rows.append(
-        f'<tr><td><code>Base</code></td><td><code>{_short_ts(fs_unix)}</code></td>'
-        f'<td><b>{_esc(earliest_name)}</b> <i>(Initial Baseline)</i></td></tr>'
-    )
-    tbl_names = f"<table bordered striped compact><caption>🪪 Name History ({len(name_events)} changes)</caption><tr><th>#</th><th>Date (UTC)</th><th>Record / Transition</th></tr>{''.join(name_rows)}</table>"
+        nv = (h.get("new_value") or "").strip()
+        ov = (h.get("old_value") or "").strip()
+        if nv and nv.lower() not in seen_names:
+            seen_names.add(nv.lower())
+            name_entries.append({"ts": ts, "text": f"{_esc(ov or '∅')} ➔ <b>{_esc(nv)}</b>", "plain": nv, "src": "Live Diff"})
+        if ov and ov.lower() not in seen_names:
+            seen_names.add(ov.lower())
+            name_entries.append({"ts": max(1, ts - 1), "text": f"<b>{_esc(ov)}</b>", "plain": ov, "src": "Previous"})
+    for a in arch_names:
+        val = (a.get("value") or "").strip()
+        if val and val.lower() not in seen_names:
+            seen_names.add(val.lower())
+            ts = int(a.get("date") or fs_unix)
+            src = a.get("chat") or "Archive"
+            name_entries.append({"ts": ts, "text": f"<b>{_esc(val)}</b> <i>({ _esc(src) })</i>", "plain": val, "src": src})
+    name_entries.sort(key=lambda x: x["ts"], reverse=True)
+    if title and title.strip().lower() not in seen_names:
+        name_entries.insert(0, {"ts": fs_unix, "text": f"<b>{_esc(title)}</b> <i>(Current)</i>", "plain": title, "src": "Current"})
 
-    # 2. Username History Table
-    un_rows = []
-    for idx, h in enumerate(user_events[:12], 1):
+    name_rows = [
+        f'<tr><td><code>#{idx}</code></td><td><code>{_short_ts(it["ts"])}</code></td><td>{it["text"]}</td></tr>'
+        for idx, it in enumerate(name_entries[:15], 1)
+    ]
+    tbl_names = f"<table bordered striped compact><caption>🪪 Name History ({len(name_entries)})</caption><tr><th>#</th><th>Date (UTC)</th><th>Name</th></tr>{''.join(name_rows)}</table>"
+
+    # 2. Unified SangMata+ Username History (merges live diffs + archive handles newest-first!)
+    un_entries: list[dict[str, Any]] = []
+    seen_uns: set[str] = set()
+    for h in user_events:
         ts = int(h.get("detected_at") or fs_unix)
-        ov = h.get("old_value") or "none"
-        nv = h.get("new_value") or "none"
-        ov_d = f"@{_esc(ov)}" if ov and ov != "none" and not ov.startswith("@") else _esc(ov)
-        nv_d = f"@{_esc(nv)}" if nv and nv != "none" and not nv.startswith("@") else _esc(nv)
-        un_rows.append(
-            f'<tr><td><code>#{idx}</code></td><td><code>{_short_ts(ts)}</code></td>'
-            f"<td>{ov_d} ➔ <b>{nv_d}</b></td></tr>"
-        )
-    earliest_un = user_events[-1].get("old_value") if user_events else (current_username or "None")
-    un_base = f"@{_esc(str(earliest_un).lstrip('@'))}" if earliest_un and earliest_un != "None" else "<i>No Username</i>"
-    un_rows.append(
-        f'<tr><td><code>Base</code></td><td><code>{_short_ts(fs_unix)}</code></td>'
-        f"<td>{un_base} <i>(Initial Baseline)</i></td></tr>"
-    )
-    tbl_un = f"<table bordered striped compact><caption>🔗 Username History ({len(user_events)} changes)</caption><tr><th>#</th><th>Date (UTC)</th><th>Handle / Transition</th></tr>{''.join(un_rows)}</table>"
+        ov_raw = str(h.get("old_value") or "").strip().lstrip("@")
+        nv_raw = str(h.get("new_value") or "").strip().lstrip("@")
+        ov_d = f"@{_esc(ov_raw)}" if ov_raw and ov_raw.lower() != "none" else "<i>(empty)</i>"
+        nv_d = f"@{_esc(nv_raw)}" if nv_raw and nv_raw.lower() != "none" else "<i>(empty)</i>"
+        sig_key = f"{ov_raw.lower()}->{nv_raw.lower()}"
+        if sig_key not in seen_uns:
+            seen_uns.add(sig_key)
+            un_entries.append({"ts": ts, "text": f"{ov_d} ➔ <b>{nv_d}</b>", "plain": nv_d})
+        if ov_raw and ov_raw.lower() not in ("none", "(empty)", "") and ov_raw.lower() not in seen_uns:
+            seen_uns.add(ov_raw.lower())
+    for a in arch_handles:
+        uh = str(a.get("value") or "").strip().lstrip("@")
+        if uh and uh.lower() not in seen_uns:
+            seen_uns.add(uh.lower())
+            ts = int(a.get("date") or fs_unix)
+            src = a.get("chat") or "Archive"
+            un_entries.append({"ts": ts, "text": f"<b>@{_esc(uh)}</b> <i>({ _esc(src) })</i>", "plain": f"@{uh}"})
+    un_entries.sort(key=lambda x: x["ts"], reverse=True)
+    cur_un_clean = (current_username or "").strip().lstrip("@")
+    cur_tag = f"@{_esc(cur_un_clean)}" if cur_un_clean else "<i>(No Username)</i>"
+    already_cur = cur_un_clean and any(cur_un_clean.lower() in str(x["plain"]).lower() for x in un_entries)
+    if not already_cur:
+        un_entries.insert(0, {"ts": fs_unix, "text": f"<b>{cur_tag}</b> <i>(Current)</i>", "plain": f"@{cur_un_clean}" if cur_un_clean else "(empty)"})
 
-    # 3. Bio, PFP & Status Telemetry Table
+    un_rows = [
+        f'<tr><td><code>#{idx}</code></td><td><code>{_short_ts(it["ts"])}</code></td><td>{it["text"]}</td></tr>'
+        for idx, it in enumerate(un_entries[:15], 1)
+    ]
+    tbl_un = f"<table bordered striped compact><caption>🔗 Username History ({len(un_entries)})</caption><tr><th>#</th><th>Date (UTC)</th><th>Username</th></tr>{''.join(un_rows)}</table>"
+
+    # 3. Real Bio / PFP Photo / Phone Changes Only (no noisy metadata diffs!)
     extra_block = ""
     if other_events and focus == "all":
         ex_rows = "".join(
             f'<tr><td><code>{_short_ts(h.get("detected_at"))}</code></td>'
             f'<td><b>{_esc(h["field_name"])}</b></td>'
             f'<td>{_esc(h.get("old_value") or "∅")} ➔ <b>{_esc(h.get("new_value") or "∅")}</b></td></tr>'
-            for h in other_events[:10]
+            for h in other_events[:8]
         )
-        extra_block = f"<table bordered striped compact><caption>📝 Bio, PFP &amp; Status Changes ({len(other_events)})</caption><tr><th>Date (UTC)</th><th>Field</th><th>Transition</th></tr>{ex_rows}</table>"
+        extra_block = f"<table bordered striped compact><caption>📝 Bio, Phone &amp; Photo Edits ({len(other_events)})</caption><tr><th>Date (UTC)</th><th>Field</th><th>Transition</th></tr>{ex_rows}</table>"
 
     # 4. Historical Profile Photo Upload Dates (Direct Telegram metadata, zero quota!)
     pfp_block = ""
     if pfp_timeline and focus == "all":
         p_rows = "".join(
             f'<tr><td><code>#{p["index"]}</code></td><td><code>{_short_ts(p["date"])}</code></td>'
-            f'<td>{"🎬 Video PFP" if p.get("is_video") else "🖼️ Profile Photo"} uploaded</td></tr>'
+            f'<td>{"🎬 Video PFP" if p.get("is_video") else "🖼️ Profile Photo"}</td></tr>'
             for p in pfp_timeline[:8]
         )
-        pfp_block = f"<table bordered striped compact><caption>🖼️ Telegram PFP Upload Timeline ({len(pfp_timeline)} media)</caption><tr><th>#</th><th>Uploaded (UTC)</th><th>Type</th></tr>{p_rows}</table>"
+        pfp_block = f"<table bordered striped compact><caption>🖼️ PFP Upload Timeline ({len(pfp_timeline)})</caption><tr><th>#</th><th>Date (UTC)</th><th>Media</th></tr>{p_rows}</table>"
 
-    # 5. Archive Mention Hits (Recovered Past Names / Handles from Telegram dialogs & bot archives)
-    arch_list = archive_mentions or []
-    if focus == "name":
-        arch_list = [a for a in arch_list if "name" in str(a.get("field", "")).lower()]
-    elif focus == "username":
-        arch_list = [a for a in arch_list if "handle" in str(a.get("field", "")).lower()]
+    # 5. Other Archive Hits (non-name/non-handle if any)
     arch_block = ""
-    if arch_list:
+    if arch_other and focus == "all":
         a_rows = "".join(
             f'<tr><td><code>{_esc(a.get("field"))}</code></td><td><b>{_esc(a.get("value"))}</b></td>'
             f'<td>{_esc(a.get("chat") or "Archive")}<br><small>{_short_ts(a.get("date"))}</small></td></tr>'
-            for a in arch_list[:10]
+            for a in arch_other[:6]
         )
-        arch_block = f"<table bordered striped compact><caption>📜 Recovered Past &amp; Archive Records ({len(arch_list)})</caption><tr><th>Type</th><th>Recorded Value</th><th>Source &amp; Date</th></tr>{a_rows}</table>"
+        arch_block = f"<table bordered striped compact><caption>📜 Extra Archive Hits ({len(arch_other)})</caption><tr><th>Type</th><th>Value</th><th>Source</th></tr>{a_rows}</table>"
 
     # 6. Cross-Account Impostor / Reclaimed Handle Collision Radar
     col_block = ""
@@ -728,33 +772,29 @@ def render_history_rich_html(
     main_tables = f"{tbl_names}" if focus == "name" else (f"{tbl_un}" if focus == "username" else f"{tbl_names}{tbl_un}")
     tip = (
         ""
-        if (history or arch_list)
-        else "<p><i>⚡ Zero changes recorded since tracking began. Real-time MTProto stream now auto-captures every future Name, Username, Bio &amp; PFP edit in &lt;1s (0 quota).</i></p>"
+        if (clean_hist or arch_list)
+        else "<p><i>⚡ Real-time MTProto stream is monitoring every future Name, @Username, Bio &amp; PFP edit in &lt;1s (zero quota).</i></p>"
     )
     rich = (
-        f"<h3>🕰️ Galactic SangMata+ History · {_esc(title)}</h3>"
+        f"<h3>🕰️ SangMata+ History · {_esc(title)}</h3>"
         f"{summary_line}{main_tables}{extra_block}{col_block}{pfp_block}{arch_block}{common_block}{tip}"
         f"<footer>🌌 @{_esc(bot_username)} · Real-Time Zero-Quota Change Tracker</footer>"
     )
 
     fb_lines = [
-        f"🕰️ <b>Galactic SangMata+ History</b>",
-        f"┌ 👤 <b>{_esc(title)}</b> (<code>{_esc(eid)}</code>)",
-        f"├ 👁️ First Seen: <code>{_short_ts(fs_unix)}</code> · Checks: <code>{lookup_count}</code>",
-        f"└ 📡 Live Watch: {watch_badge}\n",
+        f"🕰️ <b>SangMata+ History · {_esc(title)}</b> (<code>{_esc(eid)}</code>)",
+        f"👁️ Tracked: <code>{_short_ts(fs_unix)}</code> · Checks: <code>{lookup_count}</code> · Watch: {watch_badge}\n",
     ]
     if focus in ("all", "name"):
-        fb_lines.append(f"<b>🪪 Name History ({len(name_events)})</b>")
-        for idx, h in enumerate(name_events[:6], 1):
-            fb_lines.append(f"├ #{idx} [<code>{_short_ts(h.get('detected_at'))}</code>] {_esc(h.get('old_value') or '∅')} ➔ <b>{_esc(h.get('new_value') or '∅')}</b>")
-        fb_lines.append(f"└ Base [<code>{_short_ts(fs_unix)}</code>]: <b>{_esc(earliest_name)}</b>")
+        fb_lines.append(f"<b>🪪 Names ({len(name_entries)})</b>")
+        for idx, it in enumerate(name_entries[:8], 1):
+            fb_lines.append(f"{idx}. [<code>{_short_ts(it['ts'])}</code>] {_esc(it['plain'])}")
     if focus in ("all", "username"):
-        fb_lines.append(f"\n<b>🔗 Username History ({len(user_events)})</b>")
-        for idx, h in enumerate(user_events[:6], 1):
-            fb_lines.append(f"├ #{idx} [<code>{_short_ts(h.get('detected_at'))}</code>] @{_esc(h.get('old_value') or 'none')} ➔ <b>@{_esc(h.get('new_value') or 'none')}</b>")
-        fb_lines.append(f"└ Base [<code>{_short_ts(fs_unix)}</code>]: {un_base}")
+        fb_lines.append(f"\n<b>🔗 Usernames ({len(un_entries)})</b>")
+        for idx, it in enumerate(un_entries[:8], 1):
+            fb_lines.append(f"{idx}. [<code>{_short_ts(it['ts'])}</code>] {_esc(it['plain'])}")
     if other_events and focus == "all":
-        fb_lines.append(f"\n<b>📝 Other Changes ({len(other_events)})</b>")
+        fb_lines.append(f"\n<b>📝 Bio &amp; Photo Edits ({len(other_events)})</b>")
         for h in other_events[:5]:
             fb_lines.append(f"• {_esc(h['field_name'])}: {_esc(h.get('old_value') or '∅')} ➔ <b>{_esc(h.get('new_value') or '∅')}</b>")
     if collisions:
@@ -763,10 +803,6 @@ def render_history_rich_html(
         fb_lines.append(f"\n<b>🖼️ PFP Upload Timeline ({len(pfp_timeline)})</b>")
         for p in pfp_timeline[:5]:
             fb_lines.append(f"• #{p['index']} — <code>{_short_ts(p['date'])}</code> ({'🎬 Video' if p.get('is_video') else '🖼️ Photo'})")
-    if arch_list:
-        fb_lines.append(f"\n<b>📜 Archive Mentions ({len(arch_list)})</b>")
-        for a in arch_list[:5]:
-            fb_lines.append(f"• {_esc(a.get('field'))}: <b>{_esc(a.get('value'))}</b> ({_esc(a.get('chat'))})")
     if common_chats:
         fb_lines.append(f"\n<b>🤝 Common Groups ({len(common_chats)}):</b> " + ", ".join(_esc(c["title"]) for c in common_chats[:5]))
     return rich, "\n".join(fb_lines)

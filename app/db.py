@@ -213,6 +213,9 @@ class Database:
                 async with self._pool.acquire() as conn:
                     for stmt in SCHEMA_SQL_PG:
                         await conn.execute(stmt)
+                    await conn.execute(
+                        "DELETE FROM entity_history WHERE field_name IN ('Status Badges', 'Profile Media') OR old_value IN ('Auto-Tracked', 'Passive Sighting')"
+                    )
                 await self._seed_defaults()
                 return
             except Exception as e:
@@ -223,6 +226,9 @@ class Database:
         self._sqlite.row_factory = aiosqlite.Row
         for stmt in SCHEMA_SQL_SQLITE:
             await self._sqlite.execute(stmt)
+        await self._sqlite.execute(
+            "DELETE FROM entity_history WHERE field_name IN ('Status Badges', 'Profile Media') OR old_value IN ('Auto-Tracked', 'Passive Sighting')"
+        )
         await self._sqlite.commit()
         await self._seed_defaults()
 
@@ -440,45 +446,54 @@ class Database:
             first_seen_ts = float(prev_data.get("first_seen_ts") or prev_data.get("updated_at") or now)
 
             if track_history:
-                prev_extras = ", ".join(f"@{u}" for u in (prev_data.get("all_usernames") or [])[1:])
-                cur_extras = ", ".join(f"@{u}" for u in (intel.get("all_usernames") or [])[1:])
-                prev_pch = (prev_data.get("personal_channel") or {}).get("title") or ""
-                cur_pch = (intel.get("personal_channel") or {}).get("title") or ""
-                prev_badges = ", ".join(prev_data.get("badges") or [])
-                cur_badges = ", ".join(intel.get("badges") or [])
-                prev_pfp_id = str(prev_data.get("top_pfp_id") or "")
-                cur_pfp_id = str(intel.get("top_pfp_id") or "")
-                prev_cnt = str(prev_data.get("pfp_count") or 0)
-                cur_cnt = str(intel.get("pfp_count") or 0)
+                prev_badges = prev_data.get("badges") or []
+                prev_src = str(prev_data.get("source") or "")
+                is_prev_partial = bool(
+                    prev_data.get("is_partial")
+                    or prev_src.startswith(("Passive", "MTProto Warmup"))
+                    or any(b in prev_badges for b in ("Passive Sighting", "Auto-Tracked"))
+                )
+                is_cur_partial = bool(intel.get("is_partial"))
+
                 watched_fields = [
                     ("Name", (prev_data.get("full_name") or prev_data.get("title") or "").strip(), title.strip()),
                     ("Username", (prev_data.get("username") or "").lstrip("@"), username),
-                    ("Extra Usernames", prev_extras, cur_extras),
-                    ("Bio", (prev_data.get("bio") or "").strip(), (intel.get("bio") or "").strip()),
-                    ("Phone", prev_data.get("phone_number") or "", phone),
-                    ("Personal Channel", prev_pch, cur_pch),
-                    ("Status Badges", prev_badges, cur_badges),
                 ]
+                if not is_prev_partial and not is_cur_partial:
+                    prev_extras = ", ".join(f"@{u}" for u in (prev_data.get("all_usernames") or [])[1:])
+                    cur_extras = ", ".join(f"@{u}" for u in (intel.get("all_usernames") or [])[1:])
+                    prev_pch = (prev_data.get("personal_channel") or {}).get("title") or ""
+                    cur_pch = (intel.get("personal_channel") or {}).get("title") or ""
+                    watched_fields.extend([
+                        ("Extra Usernames", prev_extras, cur_extras),
+                        ("Bio", (prev_data.get("bio") or "").strip(), (intel.get("bio") or "").strip()),
+                        ("Phone", prev_data.get("phone_number") or "", phone),
+                        ("Personal Channel", prev_pch, cur_pch),
+                    ])
+
+                placeholder_nm = f"User {eid}" if eid else ""
                 for fname, old_v, new_v in watched_fields:
+                    if fname == "Name" and placeholder_nm and old_v == placeholder_nm:
+                        continue
                     if new_v != old_v and (old_v or new_v):
                         changes.append({"field": fname, "old": old_v, "new": new_v, "at": now})
                         await self._exec(
                             "INSERT INTO entity_history (entity_key, entity_id, field_name, old_value, new_value, detected_at) VALUES (?, ?, ?, ?, ?, ?)",
                             ekey, eid, fname, old_v, new_v, now,
                         )
-                if cur_cnt != prev_cnt:
-                    changes.append({"field": "Profile Media", "old": prev_cnt, "new": cur_cnt, "at": now})
-                    await self._exec(
-                        "INSERT INTO entity_history (entity_key, entity_id, field_name, old_value, new_value, detected_at) VALUES (?, ?, ?, ?, ?, ?)",
-                        ekey, eid, "Profile Media", prev_cnt, cur_cnt, now,
-                    )
-                elif prev_pfp_id and cur_pfp_id and cur_pfp_id != prev_pfp_id:
-                    ov, nv = f"Photo #{prev_cnt}", f"Updated PFP #{cur_cnt}"
-                    changes.append({"field": "Profile Photo", "old": ov, "new": nv, "at": now})
-                    await self._exec(
-                        "INSERT INTO entity_history (entity_key, entity_id, field_name, old_value, new_value, detected_at) VALUES (?, ?, ?, ?, ?, ?)",
-                        ekey, eid, "Profile Photo", ov, nv, now,
-                    )
+
+                if not is_prev_partial and not is_cur_partial:
+                    prev_pfp_id = str(prev_data.get("top_pfp_id") or "")
+                    cur_pfp_id = str(intel.get("top_pfp_id") or "")
+                    prev_cnt = str(prev_data.get("pfp_count") or 0)
+                    cur_cnt = str(intel.get("pfp_count") or 0)
+                    if prev_pfp_id and cur_pfp_id and cur_pfp_id != prev_pfp_id:
+                        ov, nv = f"Photo #{prev_cnt}", f"Updated PFP #{cur_cnt}"
+                        changes.append({"field": "Profile Photo", "old": ov, "new": nv, "at": now})
+                        await self._exec(
+                            "INSERT INTO entity_history (entity_key, entity_id, field_name, old_value, new_value, detected_at) VALUES (?, ?, ?, ?, ?, ?)",
+                            ekey, eid, "Profile Photo", ov, nv, now,
+                        )
 
         intel["first_seen_ts"] = first_seen_ts
         intel["lookup_count"] = lookup_count
@@ -541,6 +556,7 @@ class Database:
         if not prev:
             base_snap = {
                 "source": "Passive Group/Chat Observer",
+                "is_partial": True,
                 "entity_type": entity_type,
                 "entity_id": entity_id,
                 "peer_id": abs(int(str(entity_id).replace("-100", ""))),
@@ -550,7 +566,7 @@ class Database:
                 "all_usernames": [uname] if uname else [],
                 "first_seen_ts": now,
                 "lookup_count": 1,
-                "badges": ["Passive Sighting"],
+                "badges": ["Standard"],
             }
             snap_json = json.dumps(base_snap, ensure_ascii=False)
             if self.is_pg:
@@ -648,6 +664,7 @@ class Database:
             if not prev:
                 base_snap = {
                     "source": "MTProto Warmup Baseline",
+                    "is_partial": True,
                     "entity_type": etype,
                     "entity_id": eid,
                     "peer_id": abs(int(str(eid).replace("-100", ""))),
@@ -657,7 +674,7 @@ class Database:
                     "all_usernames": [un_c] if un_c else [],
                     "first_seen_ts": now,
                     "lookup_count": 1,
-                    "badges": ["Auto-Tracked"],
+                    "badges": ["Standard"],
                 }
                 sjson = json.dumps(base_snap, ensure_ascii=False)
                 if self.is_pg:
@@ -823,12 +840,12 @@ class Database:
     async def get_history(self, entity_id: int | None = None, entity_key: str = "", limit: int = 20) -> list[dict[str, Any]]:
         if entity_id:
             return await self._fetchall(
-                "SELECT field_name, old_value, new_value, detected_at FROM entity_history WHERE entity_id = ? ORDER BY detected_at DESC LIMIT ?",
+                "SELECT field_name, old_value, new_value, detected_at FROM entity_history WHERE entity_id = ? AND field_name NOT IN ('Status Badges', 'Profile Media') ORDER BY detected_at DESC LIMIT ?",
                 entity_id, limit,
             )
         if entity_key:
             return await self._fetchall(
-                "SELECT field_name, old_value, new_value, detected_at FROM entity_history WHERE entity_key = ? ORDER BY detected_at DESC LIMIT ?",
+                "SELECT field_name, old_value, new_value, detected_at FROM entity_history WHERE entity_key = ? AND field_name NOT IN ('Status Badges', 'Profile Media') ORDER BY detected_at DESC LIMIT ?",
                 entity_key, limit,
             )
         return []
