@@ -299,10 +299,11 @@ def compute_risk_score(intel: dict[str, Any]) -> dict[str, Any]:
 class IntelligenceService:
     """Unified Bot API 10.5 + Hybrid MTProto + Snapshot History Engine."""
 
-    def __init__(self, bot_api: BotApiClient, mtproto: MtprotoBridge, db: Database):
+    def __init__(self, bot_api: BotApiClient, mtproto: MtprotoBridge, db: Database, owner_id: int | None = None):
         self.bot_api = bot_api
         self.mtproto = mtproto
         self.db = db
+        self.owner_id = owner_id
 
     async def lookup(
         self,
@@ -419,10 +420,21 @@ class IntelligenceService:
         if parsed.get("post_id"):
             intel["referenced_post_id"] = parsed["post_id"]
 
-        # Privacy Check: redact hidden user mobile numbers (cached in RAM)
+        # Copy dict before applying per-caller redactions or enrichment so MTProto cache stays clean
+        intel = dict(intel)
+
+        # Privacy Check: redact hidden contacts & protect userbot owner's personal/contact phones from external viewers
+        is_explicit_contact = intel.get("entity_type") == "contact" or "Shared Contact" in str(intel.get("source") or "")
+        is_external_viewer = bool(actor_id and self.owner_id and actor_id != self.owner_id and actor_id != intel.get("entity_id"))
         if await self.db.is_contact_hidden(intel.get("entity_id"), intel.get("username")):
             intel["phone_number"] = ""
             intel["phone_hidden_by_admin"] = True
+        elif is_external_viewer and not is_explicit_contact:
+            if intel.get("phone_number"):
+                intel["phone_number"] = ""
+            if intel.get("badges"):
+                clean_badges = [b for b in intel["badges"] if b not in ("Mutual Contact", "Saved Contact")]
+                intel["badges"] = clean_badges or ["Standard"]
 
         # Compute Trust & Risk Score (0-100)
         intel["risk"] = compute_risk_score(intel)

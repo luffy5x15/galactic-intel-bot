@@ -539,12 +539,14 @@ def run_tests():
                 [{"field_name": "Status Badges", "old_value": "Passive Sighting", "new_value": "Standard", "detected_at": 1797550000}],
                 archive_mentions=[
                     {"field": "Past Name", "value": "FOUNDER ROHAR PAY", "date": 1789043099, "chat": "@SangMata_BOT"},
+                    {"field": "Archive Name", "value": "@@OrissPiro", "date": 1785836599, "chat": "ORISS GC"},
                     {"field": "Past @Handle", "value": "@FounderRoharPay", "date": 1789043099, "chat": "@SangMata_BOT"},
+                    {"field": "Past @Handle", "value": "@RealOriss", "date": 1796876214, "chat": "@SangMata_BOT"},
                 ],
                 current_username="RealOriss",
             )
-            assert "Status Badges" not in hist_merged and "Passive Sighting" not in hist_merged
-            assert "FOUNDER ROHAR PAY" in hist_merged and "@FounderRoharPay" in hist_merged
+            assert "Status Badges" not in hist_merged and "Passive Sighting" not in hist_merged and "@@OrissPiro" not in hist_merged
+            assert "FOUNDER ROHAR PAY" in hist_merged and "@FounderRoharPay" in hist_merged and "10 Dec 26 04:16" in hist_merged
 
             # 14. Alt/external account tapping Left Owned Vault gets clear Session Scope notice & safe picker
             post_upd({
@@ -559,6 +561,27 @@ def run_tests():
             alt_msg = [p for m, p in captured_calls if m == "sendRichMessage"][-1]
             assert "Session Scope Notice" in alt_msg["rich_message"]["html"] and "5005777092" in alt_msg["rich_message"]["html"]
             assert "Empire Vault" not in json.dumps(alt_msg["reply_markup"])
+
+            # 15. External viewer phone/contact privacy check (cannot leak owner's userbot phone or Mutual Contact badge)
+            orig_mt_en = app_main.mtproto.enabled
+            orig_insp = app_main.mtproto.inspect_peer
+            app_main.intel_service.owner_id = 5137934602
+            app_main.mtproto.enabled = True
+            async def _mock_insp(tgt, bypass_cache=False):
+                return {
+                    "source": "Bot API + MTProto", "entity_type": "user", "entity_id": 5137934602,
+                    "full_name": "Luffy", "username": "Monkey_D_luffy70", "all_usernames": ["Monkey_D_luffy70"],
+                    "phone_number": "+919999999999", "badges": ["Mutual Contact"], "pfp_count": 2,
+                }
+            app_main.mtproto.inspect_peer = _mock_insp
+            try:
+                ext_r = _aio.run(app_main.intel_service.lookup(5137934602, actor_id=9999999))
+                assert ext_r["intel"]["phone_number"] == "" and "Mutual Contact" not in ext_r["intel"]["badges"]
+                own_r = _aio.run(app_main.intel_service.lookup(5137934602, actor_id=5137934602))
+                assert own_r["intel"]["phone_number"] == "+919999999999" and "Mutual Contact" in own_r["intel"]["badges"]
+            finally:
+                app_main.mtproto.enabled = orig_mt_en
+                app_main.mtproto.inspect_peer = orig_insp
         finally:
             app_main.bot_api.call = orig_call
             app_main.bot_api.download_file_by_id = orig_dl

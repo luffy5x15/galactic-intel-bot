@@ -670,11 +670,13 @@ def render_history_rich_html(
             name_entries.append({"ts": max(1, ts - 1), "text": f"<b>{_esc(ov)}</b>", "plain": ov, "src": "Previous"})
     for a in arch_names:
         val = (a.get("value") or "").strip()
-        if val and val.lower() not in seen_names:
+        if not val or val.startswith("@"):
+            continue
+        if val.lower() not in seen_names:
             seen_names.add(val.lower())
             ts = int(a.get("date") or fs_unix)
             src = a.get("chat") or "Archive"
-            name_entries.append({"ts": ts, "text": f"<b>{_esc(val)}</b> <i>({ _esc(src) })</i>", "plain": val, "src": src})
+            name_entries.append({"ts": ts, "text": f"<b>{_esc(val)}</b> <i>({_esc(src)})</i>", "plain": val, "src": src})
     name_entries.sort(key=lambda x: x["ts"], reverse=True)
     if title and title.strip().lower() not in seen_names:
         name_entries.insert(0, {"ts": fs_unix, "text": f"<b>{_esc(title)}</b> <i>(Current)</i>", "plain": title, "src": "Current"})
@@ -706,11 +708,14 @@ def render_history_rich_html(
             seen_uns.add(uh.lower())
             ts = int(a.get("date") or fs_unix)
             src = a.get("chat") or "Archive"
-            un_entries.append({"ts": ts, "text": f"<b>@{_esc(uh)}</b> <i>({ _esc(src) })</i>", "plain": f"@{uh}"})
+            un_entries.append({"ts": ts, "text": f"<b>@{_esc(uh)}</b> <i>({_esc(src)})</i>", "plain": f"@{uh}"})
     un_entries.sort(key=lambda x: x["ts"], reverse=True)
     cur_un_clean = (current_username or "").strip().lstrip("@")
     cur_tag = f"@{_esc(cur_un_clean)}" if cur_un_clean else "<i>(No Username)</i>"
-    already_cur = cur_un_clean and any(cur_un_clean.lower() in str(x["plain"]).lower() for x in un_entries)
+    already_cur = bool(
+        cur_un_clean
+        and any(cur_un_clean.lower() == str(x["plain"]).strip().lstrip("@").lower() for x in un_entries)
+    )
     if not already_cur:
         un_entries.insert(0, {"ts": fs_unix, "text": f"<b>{cur_tag}</b> <i>(Current)</i>", "plain": f"@{cur_un_clean}" if cur_un_clean else "(empty)"})
 

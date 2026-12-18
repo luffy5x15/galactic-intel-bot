@@ -28,7 +28,7 @@ settings: Settings = load_settings()
 db = Database(database_url=settings.database_url)
 bot_api = BotApiClient(settings.bot_token)
 mtproto = MtprotoBridge(settings.api_id, settings.api_hash, settings.session_string, cache_ttl=min(20, settings.cache_ttl_sec))
-intel_service = IntelligenceService(bot_api, mtproto, db)
+intel_service = IntelligenceService(bot_api, mtproto, db, owner_id=settings.owner_id)
 router: BotRouter | None = None
 
 

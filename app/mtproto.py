@@ -706,7 +706,8 @@ class MtprotoBridge:
         )
         if has_real_photo:
             try:
-                pfp_count = await client.get_chat_photos_count(chat_id)
+                cnt = await client.get_chat_photos_count(chat_id)
+                pfp_count = max(1, int(cnt or 0))
             except Exception:
                 pfp_count = 1
         else:
@@ -970,6 +971,7 @@ class MtprotoBridge:
 
             # Section-aware SangMata parser: separates Names vs Usernames & extracts real dates inside [...]
             sec = ""
+            found_structured = False
             for raw_ln in head_txt.splitlines():
                 ln = raw_ln.strip()
                 if not ln:
@@ -987,41 +989,46 @@ class MtprotoBridge:
                     vl = val_raw.lstrip("@").lower()
                     if vl and vl not in bot_handles and vl != src_handle and vl not in ("(empty)", "empty", "none", "(none)", "unknown", "(no username)", "-"):
                         ftype = sec or ("Past @Handle" if val_raw.startswith("@") else "Past Name")
-                        if not (ftype == "Past @Handle" and vl in cur_uns):
-                            sig = (ftype, vl)
-                            if sig not in seen_sigs:
-                                seen_sigs.add(sig)
-                                out_v = f"@{val_raw.lstrip('@')}" if ftype == "Past @Handle" else val_raw
-                                results.append({"field": ftype, "value": out_v, "date": _parse_bracket_ts(dt_str, mdate), "chat": src_name})
+                        if ftype == "Past Name" and val_raw.startswith("@"):
+                            ftype = "Past @Handle"
+                        found_structured = True
+                        sig = (ftype, vl)
+                        if sig not in seen_sigs:
+                            seen_sigs.add(sig)
+                            out_v = f"@{val_raw.lstrip('@')}" if ftype == "Past @Handle" else val_raw
+                            results.append({"field": ftype, "value": out_v, "date": _parse_bracket_ts(dt_str, mdate), "chat": src_name})
 
-            for pat, ftype in [
-                (r"(?:Name|Title|First Name|Full Name)\s*[:\-]\s*([^\n|]{2,64})", "Archive Name"),
-                (r"(?:Username|Handle|User)\s*[:\-]\s*@([A-Za-z0-9_]{3,32})", "Archive @Handle"),
-            ]:
-                for match in re.findall(pat, head_txt, flags=re.IGNORECASE):
-                    val = match.strip(" •|:-")
-                    vl = val.lstrip("@").lower()
-                    if not val or vl in bot_handles or vl == src_handle or vl in ("none", "empty", "unknown", "(no username)"):
-                        continue
-                    if val.lstrip("@").isdigit() or (ftype == "Archive @Handle" and vl in cur_uns):
-                        continue
-                    if val.startswith("@") and vl in cur_uns:
-                        continue
-                    sig = (ftype, vl)
-                    if sig not in seen_sigs:
-                        seen_sigs.add(sig)
-                        out_val = f"@{val.lstrip('@')}" if ftype == "Archive @Handle" else val
-                        results.append({"field": ftype, "value": out_val, "date": mdate, "chat": src_name})
+            if not found_structured:
+                for pat, ftype in [
+                    (r"(?:Name|Title|First Name|Full Name)\s*[:\-]\s*([^\n|]{2,64})", "Archive Name"),
+                    (r"(?:Username|Handle|User)\s*[:\-]\s*@([A-Za-z0-9_]{3,32})", "Archive @Handle"),
+                ]:
+                    for match in re.findall(pat, head_txt, flags=re.IGNORECASE):
+                        val = match.strip(" •|:-")
+                        vl = val.lstrip("@").lower()
+                        if not val or vl in bot_handles or vl == src_handle or vl in ("none", "empty", "unknown", "(no username)"):
+                            continue
+                        if ftype == "Archive Name" and (val.startswith("@") or "@" in val):
+                            continue
+                        if val.lstrip("@").isdigit() or (ftype == "Archive @Handle" and vl in cur_uns):
+                            continue
+                        if val.startswith("@") and vl in cur_uns:
+                            continue
+                        sig = (ftype, vl)
+                        if sig not in seen_sigs:
+                            seen_sigs.add(sig)
+                            out_val = f"@{val.lstrip('@')}" if ftype == "Archive @Handle" else val
+                            results.append({"field": ftype, "value": out_val, "date": mdate, "chat": src_name})
 
-            if any(k in head_txt.lower() for k in ("username", "history", "names", "id:", "first name", "sangmata", "teleinfo", "creation")):
-                for uh in re.findall(r"@([A-Za-z0-9_]{4,32})", head_txt):
-                    ul = uh.lower()
-                    if ul in bot_handles or ul == src_handle or ul in cur_uns:
-                        continue
-                    sig = ("Archive @Handle", ul)
-                    if sig not in seen_sigs:
-                        seen_sigs.add(sig)
-                        results.append({"field": "Archive @Handle", "value": f"@{uh}", "date": mdate, "chat": src_name})
+                if any(k in head_txt.lower() for k in ("username", "history", "names", "id:", "first name", "sangmata", "teleinfo", "creation")):
+                    for uh in re.findall(r"@([A-Za-z0-9_]{4,32})", head_txt):
+                        ul = uh.lower()
+                        if ul in bot_handles or ul == src_handle or ul in cur_uns:
+                            continue
+                        sig = ("Archive @Handle", ul)
+                        if sig not in seen_sigs:
+                            seen_sigs.add(sig)
+                            results.append({"field": "Archive @Handle", "value": f"@{uh}", "date": mdate, "chat": src_name})
 
         # 1. Paginated global search for numeric entity ID (skips @GalacticIntel_bot self-messages!)
         off_rate = 0

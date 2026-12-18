@@ -79,7 +79,7 @@ class BotRouter:
         self,
         data: dict[str, Any],
         pfp_idx: int = 0,
-        timeout_sec: float = 1.15,
+        timeout_sec: float = 1.6,
     ) -> tuple[list[tuple[str, bytes, str, str]] | None, str, int, int]:
         """Resolve profile media: native multi-slide <tg-slideshow> when pfp_count > 1, else single PFP."""
         eid = data.get("entity_id")
@@ -93,7 +93,7 @@ class BotRouter:
             try:
                 batch = await asyncio.wait_for(
                     self.mtproto.get_pfp_batch(
-                        target_arg, start=0, count=min(8, pfp_count), fast_preview=True, force_photo=True
+                        target_arg, start=0, count=min(6, pfp_count), fast_preview=True, force_photo=True
                     ),
                     timeout=timeout_sec,
                 )
@@ -206,7 +206,7 @@ class BotRouter:
         eid = data.get("entity_id")
         pfp_count = int(data.get("pfp_count") or 0)
         (media_items, mkind, actual_idx, total), watched = await asyncio.gather(
-            self._resolve_card_media(data, pfp_idx, timeout_sec=1.15),
+            self._resolve_card_media(data, pfp_idx, timeout_sec=1.6),
             self.db.is_watched(entity_id=eid) if eid else asyncio.sleep(0, result=False),
         )
         slide_cnt = len(media_items) if mkind == "slideshow" else 0
