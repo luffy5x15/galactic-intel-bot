@@ -568,11 +568,19 @@
             <tr><th>Datacenter</th><td>${esc(d.datacenter || "N/A")}</td></tr>
             <tr><th>Created</th><td>${esc(d.created_str || "N/A")} (${esc(d.age_str || "?")})</td></tr>
             <tr><th>Data Source</th><td>${esc(d.source || "Hybrid")}</td></tr>
+            ${d.rating_level !== undefined && d.rating_level !== null ? `<tr><th>⭐ Stars Level</th><td><b>Lvl ${esc(d.rating_level)}</b> (${Number(d.rating_stars || 0).toLocaleString()} ★${d.rating_next_stars ? ` / Next: ${Number(d.rating_next_stars).toLocaleString()}` : ""})</td></tr>` : ""}
+            ${d.boost_level || d.boosts_applied ? `<tr><th>⚡ Boosts</th><td>Lvl ${esc(d.boost_level || 0)} (${esc(d.boosts_applied || 0)} boosts)</td></tr>` : ""}
             ${d.last_seen ? `<tr><th>Last Seen</th><td>${esc(d.last_seen)}</td></tr>` : ""}
+            ${d.saved_music ? `<tr><th>🎵 Profile Music</th><td>${esc(d.saved_music)}</td></tr>` : ""}
+            ${d.emoji_status ? `<tr><th>🎭 Emoji Status</th><td>${esc(d.emoji_status)}</td></tr>` : ""}
             ${d.birthday ? `<tr><th>Birthday</th><td class="mono">${esc(d.birthday)}</td></tr>` : ""}
             ${d.bot_active_users ? `<tr><th>Monthly Users</th><td class="mono">${Number(d.bot_active_users).toLocaleString()}</td></tr>` : ""}
             ${d.members_count ? `<tr><th>Members</th><td class="mono">${Number(d.members_count).toLocaleString()}${d.online_count ? ` (${d.online_count} online)` : ""}</td></tr>` : ""}
-            ${d.stargifts_count ? `<tr><th>Star Gifts</th><td>${esc(d.stargifts_count)}</td></tr>` : ""}
+            ${d.stargifts_count || d.gifts_policy ? `<tr><th>🎁 Star Gifts</th><td>${esc(d.stargifts_count || 0)}${d.gifts_policy ? ` (${esc(d.gifts_policy)})` : ""}</td></tr>` : ""}
+            ${d.accent_color ? `<tr><th>🎨 Name Color</th><td>${esc(d.accent_color)}</td></tr>` : ""}
+            ${d.profile_color ? `<tr><th>🖼️ Profile Color</th><td>${esc(d.profile_color)}</td></tr>` : ""}
+            ${d.ttl_period ? `<tr><th>⏱️ Auto-Delete</th><td class="mono">${esc(d.ttl_period)}</td></tr>` : ""}
+            ${d.business_summary ? `<tr><th>🏢 Business</th><td>${esc(d.business_summary)}</td></tr>` : ""}
             ${d.common_chats_count !== undefined ? `<tr><th>Common Chats</th><td>${esc(d.common_chats_count)}</td></tr>` : ""}
             ${d.bio ? `<tr><th>Bio</th><td>${esc(d.bio)}</td></tr>` : ""}
           </table>

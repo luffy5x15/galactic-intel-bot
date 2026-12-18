@@ -158,8 +158,10 @@ def run_tests():
             assert "1293913826" in html_out and "Ace" in html_out and "DC 5" in html_out
             assert 'tg://photo?id=pfp0' in html_out and last_rich["_media_count"] == 1
             assert "Entity Lookup Failed" not in html_out
+            mk_str = json.dumps(last_rich["reply_markup"])
+            assert "Prev" not in mk_str and "Next" not in mk_str
 
-            # Interactive PFP flip callback (◀️ Prev / Next ▶️ -> editMessageText)
+            # Interactive PFP callback (legacy flip button -> editMessageText)
             post_upd({
                 "update_id": 2001,
                 "callback_query": {
@@ -171,7 +173,7 @@ def run_tests():
             })
             edit_msgs = [p for m, p in captured_calls if m == "editMessageText"]
             assert edit_msgs, "Expected editMessageText on PFP flip"
-            assert "2 / 2" in edit_msgs[-1]["rich_message"]["html"] and edit_msgs[-1]["_media_count"] == 1
+            assert 'tg://photo?id=pfp0' in edit_msgs[-1]["rich_message"]["html"] and edit_msgs[-1]["_media_count"] == 1
 
             # Shared channel
             post_upd({
@@ -459,6 +461,54 @@ def run_tests():
                     app_main.mtproto.rejoin_channel = orig_rj
             finally:
                 app_main.mtproto.scan_ownership = orig_scan_own
+
+            # 12. Native <tg-slideshow> + Layer 220 Stars Level, Profile Music & Symmetrical Sections
+            from app.renderers import build_intel_inline_markup, render_intel_rich_html
+            rich_slide = render_intel_rich_html(
+                {
+                    "entity_type": "user",
+                    "entity_id": 1293913826,
+                    "full_name": "Ace",
+                    "username": "FlAmE_GoD18",
+                    "pfp_count": 7,
+                    "rating_level": 7,
+                    "rating_stars": 12500,
+                    "rating_next_stars": 20000,
+                    "saved_music": "YOASOBI — Idol (3:33)",
+                    "gifts_policy": "Unique NFTs Only",
+                    "stargifts_count": 14,
+                    "emoji_status": "NFT: Plush Pepe",
+                    "emoji_status_url": "https://t.me/nft/PlushPepe-1",
+                    "accent_color": "Crimson (+Pattern)",
+                    "profile_color": "Purple (+Pattern)",
+                    "ttl_period": "7d",
+                    "main_tab": "Gifts",
+                    "active_stories": 2,
+                    "has_stories": True,
+                    "datacenter": "DC 5",
+                    "region": "Asia-Pacific",
+                },
+                media_kind="slideshow",
+                slide_count=4,
+                pfp_total=7,
+            )
+            assert "<tg-slideshow>" in rich_slide and "<figcaption>" not in rich_slide
+            assert 'tg://photo?id=s3' in rich_slide
+            assert "Lvl 7" in rich_slide and "YOASOBI — Idol" in rich_slide and "Unique NFTs Only" in rich_slide
+            assert "PlushPepe-1" in rich_slide and "Purple (+Pattern)" in rich_slide
+            no_flip_mk = build_intel_inline_markup({"entity_id": 1293913826, "pfp_count": 7}, include_actions=True)
+            assert "Prev" not in json.dumps(no_flip_mk) and "Next" not in json.dumps(no_flip_mk)
+
+            ch_rich = render_intel_rich_html({
+                "entity_type": "channel",
+                "entity_id": -1001234567,
+                "full_name": "Element Lab",
+                "boost_level": 6,
+                "boosts_applied": 31,
+                "boosts_unrestrict": 5,
+                "kicked_count": 14,
+            })
+            assert "Lvl 6" in ch_rich and "31 boosts" in ch_rich and "14" in ch_rich
         finally:
             app_main.bot_api.call = orig_call
             app_main.bot_api.download_file_by_id = orig_dl

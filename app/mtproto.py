@@ -108,6 +108,105 @@ def _extract_usernames(obj: Any) -> list[str]:
     return out
 
 
+def _extract_peer_color(color_obj: Any) -> str | None:
+    if not color_obj:
+        return None
+    cid = getattr(color_obj, "color", None)
+    name = ACCENT_COLORS.get(cid) if cid is not None else None
+    has_bg = bool(getattr(color_obj, "background_emoji_id", None))
+    if name and has_bg:
+        return f"{name} (+Pattern)"
+    if name:
+        return name
+    if cid is not None:
+        return f"Color #{cid}" + (" (+Pattern)" if has_bg else "")
+    return "Custom Pattern" if has_bg else None
+
+
+def _extract_emoji_status(status_obj: Any) -> tuple[str | None, str | None]:
+    if not status_obj:
+        return None, None
+    sname = type(status_obj).__name__
+    if "Empty" in sname:
+        return None, None
+    title = getattr(status_obj, "title", None)
+    slug = getattr(status_obj, "slug", None)
+    if title and slug:
+        return f"NFT: {title}", f"https://t.me/nft/{slug}"
+    if title:
+        return str(title), None
+    doc_id = getattr(status_obj, "document_id", None)
+    if doc_id:
+        return f"Custom Emoji (#{str(doc_id)[-6:]})", None
+    return None, None
+
+
+def _extract_saved_music(doc: Any) -> str | None:
+    if not doc:
+        return None
+    for attr in getattr(doc, "attributes", None) or []:
+        if "Audio" in type(attr).__name__:
+            title = (getattr(attr, "title", None) or "").strip()
+            perf = (getattr(attr, "performer", None) or "").strip()
+            dur = int(getattr(attr, "duration", 0) or 0)
+            dur_str = f" ({dur // 60}:{dur % 60:02d})" if dur > 0 else ""
+            if perf and title:
+                return f"{perf} — {title}{dur_str}"
+            if title or perf:
+                return f"{title or perf}{dur_str}"
+            return f"Saved Audio{dur_str}"
+    return "Saved Audio Track"
+
+
+def _extract_gifts_policy(dg: Any) -> str:
+    if not dg:
+        return "All Accepted"
+    checks = [
+        ("disallow_unlimited_stargifts", "Standard"),
+        ("disallow_limited_stargifts", "Limited"),
+        ("disallow_unique_stargifts", "Unique NFTs"),
+        ("disallow_premium_gifts", "Premium"),
+        ("disallow_stargifts_from_channels", "Channel Gifts"),
+    ]
+    allowed = [label for attr, label in checks if not getattr(dg, attr, False)]
+    if not allowed:
+        return "Disabled"
+    if len(allowed) == len(checks):
+        return "All Accepted"
+    return ", ".join(allowed) + " Only"
+
+
+def _format_ttl(seconds: int | None) -> str | None:
+    if not seconds or int(seconds) <= 0:
+        return None
+    s = int(seconds)
+    if s % 86400 == 0:
+        return f"{s // 86400}d"
+    if s % 3600 == 0:
+        return f"{s // 3600}h"
+    if s % 60 == 0:
+        return f"{s // 60}m"
+    return f"{s}s"
+
+
+def _extract_profile_tab(tab_obj: Any) -> str | None:
+    if not tab_obj:
+        return None
+    name = type(tab_obj).__name__.replace("ProfileTab", "")
+    return name or None
+
+
+def _extract_stars_rating(sr: Any) -> dict[str, Any]:
+    if not sr:
+        return {}
+    return {
+        "level": int(getattr(sr, "level", 0) or 0),
+        "stars": int(getattr(sr, "stars", 0) or 0),
+        "current_level_stars": int(getattr(sr, "current_level_stars", 0) or 0),
+        "next_level_stars": getattr(sr, "next_level_stars", None),
+    }
+
+
 class MtprotoBridge:
     """Lazy, thread-safe, in-memory Pyrogram MTProto client with TTL cache."""
 
@@ -445,13 +544,33 @@ class MtprotoBridge:
                     break
 
         color_obj = getattr(u, "color", None)
-        accent = ACCENT_COLORS.get(getattr(color_obj, "color", -1), None) if color_obj else None
+        accent = _extract_peer_color(color_obj)
+        profile_color = _extract_peer_color(getattr(u, "profile_color", None))
+        emoji_status, emoji_status_url = _extract_emoji_status(getattr(u, "emoji_status", None))
+        saved_music = _extract_saved_music(getattr(fu, "saved_music", None))
+        gifts_policy = _extract_gifts_policy(getattr(fu, "disallowed_gifts", None))
+        rating_info = _extract_stars_rating(getattr(fu, "stars_rating", None))
+        pending_rating = _extract_stars_rating(getattr(fu, "stars_my_pending_rating", None))
+        ttl_period = _format_ttl(getattr(fu, "ttl_period", None))
+        main_tab = _extract_profile_tab(getattr(fu, "main_tab", None))
+        stories_obj = getattr(fu, "stories", None)
+        active_stories = len(getattr(stories_obj, "stories", None) or [])
+        has_stories = bool(getattr(u, "stories_max_id", None) or active_stories)
 
         bday_obj = getattr(fu, "birthday", None)
         birthday_str = ""
         if bday_obj and getattr(bday_obj, "day", None) and getattr(bday_obj, "month", None):
             yr = getattr(bday_obj, "year", None)
             birthday_str = f"{bday_obj.day:02d}/{bday_obj.month:02d}" + (f"/{yr}" if yr else "")
+
+        biz_parts = []
+        if getattr(fu, "business_location", None) and getattr(fu.business_location, "address", None):
+            biz_parts.append(fu.business_location.address)
+        if getattr(fu, "business_work_hours", None) and getattr(fu.business_work_hours, "timezone_id", None):
+            biz_parts.append(fu.business_work_hours.timezone_id)
+        if getattr(fu, "business_intro", None) and getattr(fu.business_intro, "title", None):
+            biz_parts.append(fu.business_intro.title)
+        business_summary = " · ".join(biz_parts)
 
         privacy_flags = []
         if getattr(fu, "private_forward_name", None):
@@ -460,10 +579,14 @@ class MtprotoBridge:
             privacy_flags.append("No Voice Msgs")
         if getattr(fu, "read_dates_private", False):
             privacy_flags.append("Hidden Read Dates")
-        if getattr(fu, "contact_require_premium", False):
+        if getattr(fu, "contact_require_premium", False) or getattr(u, "contact_require_premium", False):
             privacy_flags.append("Premium DM Only")
         if getattr(u, "stories_hidden", False) or getattr(u, "stories_unavailable", False):
             privacy_flags.append("Hidden Stories")
+        if getattr(fu, "blocked_my_stories_from", False):
+            privacy_flags.append("Blocked Our Stories")
+        if getattr(fu, "translations_disabled", False):
+            privacy_flags.append("No Auto-Translate")
 
         bot_features = []
         if is_bot:
@@ -530,9 +653,26 @@ class MtprotoBridge:
             "is_deleted": bool(getattr(u, "deleted", False)),
             "is_bot": is_bot,
             "accent_color": accent,
+            "profile_color": profile_color,
+            "emoji_status": emoji_status,
+            "emoji_status_url": emoji_status_url,
             "birthday": birthday_str,
             "common_chats_count": int(getattr(fu, "common_chats_count", 0) or 0),
             "stargifts_count": int(getattr(fu, "stargifts_count", 0) or 0),
+            "gifts_policy": gifts_policy,
+            "display_gifts_button": bool(getattr(fu, "display_gifts_button", False)),
+            "rating_level": rating_info.get("level"),
+            "rating_stars": rating_info.get("stars"),
+            "rating_cur_stars": rating_info.get("current_level_stars"),
+            "rating_next_stars": rating_info.get("next_level_stars"),
+            "rating_pending_level": pending_rating.get("level"),
+            "saved_music": saved_music,
+            "ttl_period": ttl_period,
+            "main_tab": main_tab,
+            "active_stories": active_stories,
+            "has_stories": has_stories,
+            "business_summary": business_summary,
+            "can_pin_message": bool(getattr(fu, "can_pin_message", False)),
             "personal_channel": personal_ch,
             "voice_calls": bool(getattr(fu, "phone_calls_available", False)),
             "calls_private": bool(getattr(fu, "phone_calls_private", False)),
@@ -576,11 +716,18 @@ class MtprotoBridge:
         created_iso = datetime.fromtimestamp(cdate, tz=timezone.utc).strftime("%d %b %Y, %I:%M %p UTC") if cdate else None
 
         color_obj = getattr(ch, "color", None)
-        accent = ACCENT_COLORS.get(getattr(color_obj, "color", -1), None) if color_obj else None
+        accent = _extract_peer_color(color_obj)
+        profile_color = _extract_peer_color(getattr(ch, "profile_color", None))
+        emoji_status, emoji_status_url = _extract_emoji_status(getattr(ch, "emoji_status", None))
         sset = getattr(fc, "stickerset", None)
         eset = getattr(fc, "emojiset", None)
         linked_id = getattr(fc, "linked_chat_id", None)
         loc_obj = getattr(fc, "location", None)
+        ttl_period = _format_ttl(getattr(fc, "ttl_period", None))
+        main_tab = _extract_profile_tab(getattr(fc, "main_tab", None))
+        stories_obj = getattr(fc, "stories", None)
+        active_stories = len(getattr(stories_obj, "stories", None) or [])
+        has_stories = bool(getattr(ch, "stories_max_id", None) or active_stories)
 
         flags = []
         if is_giga:
@@ -595,6 +742,14 @@ class MtprotoBridge:
             flags.append("Aggressive Anti-Spam")
         if getattr(fc, "paid_media_allowed", False):
             flags.append("Paid Media")
+        if getattr(fc, "paid_reactions_available", False):
+            flags.append("Star Reactions")
+        if getattr(fc, "stargifts_available", False):
+            flags.append("Channel Gifts")
+        if getattr(fc, "hidden_prehistory", False):
+            flags.append("Hidden History")
+        if getattr(fc, "participants_hidden", False):
+            flags.append("Members Hidden")
         if getattr(ch, "autotranslation", False):
             flags.append("Auto-Translate")
         if getattr(ch, "call_active", False):
@@ -602,11 +757,12 @@ class MtprotoBridge:
         if getattr(ch, "slowmode_enabled", False):
             flags.append(f"Slowmode {getattr(fc, 'slowmode_seconds', 0)}s")
 
+        boost_level = int(getattr(ch, "level", 0) or 0)
         badges = []
         if getattr(ch, "verified", False):
             badges.append("Verified")
-        if getattr(ch, "level", 0):
-            badges.append(f"Boost Lvl {ch.level}")
+        if boost_level:
+            badges.append(f"Boost Lvl {boost_level}")
         if is_forum:
             badges.append("Forum Topics")
 
@@ -630,6 +786,7 @@ class MtprotoBridge:
             "online_count": int(getattr(fc, "online_count", 0) or 0),
             "admins_count": int(getattr(fc, "admins_count", 0) or 0),
             "banned_count": int(getattr(fc, "banned_count", 0) or 0),
+            "kicked_count": int(getattr(fc, "kicked_count", 0) or 0),
             "pfp_count": pfp_count,
             "top_pfp_id": str(getattr(photo, "photo_id", "") or getattr(chat_photo, "id", "") or ""),
             "linked_chat_id": int(f"-100{linked_id}") if linked_id else None,
@@ -640,7 +797,19 @@ class MtprotoBridge:
             "requests_pending": int(getattr(fc, "requests_pending", 0) or 0),
             "send_paid_stars": getattr(ch, "send_paid_messages_stars", None),
             "accent_color": accent,
+            "profile_color": profile_color,
+            "emoji_status": emoji_status,
+            "emoji_status_url": emoji_status_url,
+            "boost_level": boost_level,
             "boosts_applied": int(getattr(fc, "boosts_applied", 0) or 0),
+            "boosts_unrestrict": int(getattr(fc, "boosts_unrestrict", 0) or 0),
+            "ttl_period": ttl_period,
+            "main_tab": main_tab,
+            "active_stories": active_stories,
+            "has_stories": has_stories,
+            "reactions_limit": getattr(fc, "reactions_limit", None),
+            "can_view_participants": bool(getattr(fc, "can_view_participants", False)),
+            "hidden_prehistory": bool(getattr(fc, "hidden_prehistory", False)),
             "badges": badges or ["Public" if primary_un else "Private"],
             "is_verified": bool(getattr(ch, "verified", False)),
             "is_scam": bool(getattr(ch, "scam", False)),
@@ -729,11 +898,15 @@ class MtprotoBridge:
                 pdate = getattr(photo, "date", None)
                 dts = int(pdate.timestamp()) if hasattr(pdate, "timestamp") else (int(pdate) if isinstance(pdate, (int, float)) else None)
                 prev_fid = fid
-                if not is_vid and (getattr(photo, "file_size", 0) or 0) > 45000:
-                    thumbs = getattr(photo, "thumbs", None) or []
-                    good = [th for th in thumbs if (getattr(th, "width", 0) or 0) >= 320 and getattr(th, "file_id", None)]
+                thumbs = getattr(photo, "thumbs", None) or []
+                good = [th for th in thumbs if (getattr(th, "width", 0) or 0) >= 320 and getattr(th, "file_id", None)]
+                if is_vid:
                     if good:
                         prev_fid = min(good, key=lambda th: getattr(th, "file_size", 999999) or 999999).file_id
+                    elif thumbs and getattr(thumbs[-1], "file_id", None):
+                        prev_fid = thumbs[-1].file_id
+                elif (getattr(photo, "file_size", 0) or 0) > 45000 and good:
+                    prev_fid = min(good, key=lambda th: getattr(th, "file_size", 999999) or 999999).file_id
                 items.append((fid, prev_fid, is_vid, dts))
         except Exception as e:
             print(f"[MTProto] _get_pfp_meta_list({target}) err: {e}")
@@ -960,7 +1133,7 @@ class MtprotoBridge:
         except Exception:
             return []
 
-    async def get_pfp_at(self, target: int | str, index: int = 0, fast_preview: bool = True) -> tuple[bytes, str, int, int] | None:
+    async def get_pfp_at(self, target: int | str, index: int = 0, fast_preview: bool = True, force_photo: bool = False) -> tuple[bytes, str, int, int] | None:
         """Fetch and cache a single PFP (photo or video) at zero-based index."""
         norm_key = str(target).strip().lstrip("@").lower()
         req_count = max(1, index + 2) if index >= 0 else 1
@@ -970,8 +1143,12 @@ class MtprotoBridge:
 
         total = len(meta_list)
         actual_idx = index % total
+        full_fid, prev_fid, is_vid = meta_list[actual_idx][:3]
+        want_static_thumb = bool(force_photo and is_vid and prev_fid and prev_fid != full_fid)
+        effective_vid = bool(is_vid and not want_static_thumb)
+        cache_scope = f"{norm_key}#p" if want_static_thumb else norm_key
         now = time.time()
-        blob_key = (norm_key, actual_idx)
+        blob_key = (cache_scope, actual_idx)
         cached = self._pfp_blob_cache.get(blob_key)
         if cached and (now - cached[0]) < self.media_cache_ttl:
             blob, fname = cached[1]
@@ -981,11 +1158,10 @@ class MtprotoBridge:
         if not client:
             return None
 
-        full_fid, prev_fid, is_vid = meta_list[actual_idx][:3]
-        dl_fid = prev_fid if (fast_preview and not is_vid) else full_fid
+        dl_fid = prev_fid if (want_static_thumb or (fast_preview and not is_vid)) else full_fid
         try:
             res = await client.download_media(dl_fid, in_memory=True)
-            parsed = self._read_downloaded_bytes(res, default_is_vid=is_vid)
+            parsed = self._read_downloaded_bytes(res, default_is_vid=effective_vid)
             if not parsed:
                 return None
             blob, ext = parsed
@@ -1021,7 +1197,7 @@ class MtprotoBridge:
             finally:
                 self._prefetch_inflight.discard(key)
 
-    async def get_pfp_batch(self, target: int | str, start: int = 0, count: int = 8, fast_preview: bool = False) -> list[tuple[bytes, str, int]]:
+    async def get_pfp_batch(self, target: int | str, start: int = 0, count: int = 8, fast_preview: bool = False, force_photo: bool = False) -> list[tuple[bytes, str, int]]:
         """Download up to `count` PFPs in parallel for native slideshow / album view."""
         meta_list = await self._get_pfp_meta_list(target, min_count=start + count)
         if not meta_list:
@@ -1029,7 +1205,7 @@ class MtprotoBridge:
         total = len(meta_list)
         take = min(count, total)
         indices = [(start + i) % total for i in range(take)]
-        fetched = await asyncio.gather(*(self.get_pfp_at(target, idx, fast_preview=fast_preview) for idx in indices), return_exceptions=True)
+        fetched = await asyncio.gather(*(self.get_pfp_at(target, idx, fast_preview=fast_preview, force_photo=force_photo) for idx in indices), return_exceptions=True)
         out: list[tuple[bytes, str, int]] = []
         for item in fetched:
             if isinstance(item, tuple) and len(item) == 4:

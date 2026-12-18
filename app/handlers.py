@@ -74,19 +74,41 @@ class BotRouter:
         elif "inline_query" in upd:
             await self._on_inline(upd["inline_query"])
 
-    async def _resolve_single_pfp(
+    async def _resolve_card_media(
         self,
         data: dict[str, Any],
         pfp_idx: int = 0,
-        timeout_sec: float = 0.95,
+        timeout_sec: float = 1.15,
     ) -> tuple[list[tuple[str, bytes, str, str]] | None, str, int, int]:
-        """Resolve one profile photo/video (fast preview for inline display or ◀️/▶️ flipping)."""
+        """Resolve profile media: native multi-slide <tg-slideshow> when pfp_count > 1, else single PFP."""
         eid = data.get("entity_id")
         un = (data.get("username") or "").lstrip("@")
         target_arg: str | int = un or eid
         pfp_count = int(data.get("pfp_count") or 0)
         if not target_arg or pfp_count <= 0:
             return None, "", 0, pfp_count
+
+        if pfp_count > 1 and pfp_idx == 0 and self.mtproto.enabled:
+            try:
+                batch = await asyncio.wait_for(
+                    self.mtproto.get_pfp_batch(
+                        target_arg, start=0, count=min(8, pfp_count), fast_preview=True, force_photo=True
+                    ),
+                    timeout=timeout_sec,
+                )
+                slide_items = [
+                    (f"s{i}", b, fn if not fn.endswith(".mp4") else f"s{i}.jpg", "photo")
+                    for i, (b, fn, _) in enumerate(batch)
+                    if b and not fn.endswith(".mp4")
+                ]
+                if len(slide_items) >= 2:
+                    return slide_items, "slideshow", 0, max(pfp_count, len(slide_items))
+                if len(slide_items) == 1:
+                    return [("pfp0", slide_items[0][1], slide_items[0][2], "photo")], "photo", 0, pfp_count
+            except asyncio.TimeoutError:
+                pass
+            except Exception as e:
+                print(f"[PFP] slideshow mtproto fetch err: {e}")
 
         blob: bytes | None = None
         fname = "pfp.jpg"
@@ -136,23 +158,21 @@ class BotRouter:
         pfp_idx: int,
         watched: bool,
     ) -> None:
-        """Background progressive PFP attachment when cross-DC download exceeded 950ms."""
+        """Background progressive PFP / slideshow attachment when cross-DC download exceeded timeout."""
         data = res["intel"]
-        media_items, mkind, actual_idx, total = await self._resolve_single_pfp(data, pfp_idx, timeout_sec=8.5)
+        media_items, mkind, actual_idx, total = await self._resolve_card_media(data, pfp_idx, timeout_sec=8.5)
         if not media_items:
             return
+        slide_cnt = len(media_items) if mkind == "slideshow" else 0
         rich = render_intel_rich_html(
             data, res.get("history"), res.get("new_changes"), self.bot_username,
-            media_kind=mkind, pfp_idx=actual_idx, pfp_total=total,
+            media_kind=mkind, pfp_idx=actual_idx, pfp_total=total, slide_count=slide_cnt,
         )
         markup = build_intel_inline_markup(
             data, public_url="" if is_group else self.settings.public_url,
             include_actions=True, pfp_idx=actual_idx, pfp_total=total, is_watched=watched,
         )
         await self.bot_api.edit_rich_message(chat_id, message_id, rich, reply_markup=markup, media_items=media_items)
-        target_arg = (data.get("username") or "").lstrip("@") or data.get("entity_id")
-        if total > 1 and target_arg:
-            self._bg(self.mtproto.prefetch_neighbors(target_arg, actual_idx, total))
 
     async def _send_intel_card(
         self,
@@ -185,9 +205,10 @@ class BotRouter:
         eid = data.get("entity_id")
         pfp_count = int(data.get("pfp_count") or 0)
         (media_items, mkind, actual_idx, total), watched = await asyncio.gather(
-            self._resolve_single_pfp(data, pfp_idx, timeout_sec=0.95),
+            self._resolve_card_media(data, pfp_idx, timeout_sec=1.15),
             self.db.is_watched(entity_id=eid) if eid else asyncio.sleep(0, result=False),
         )
+        slide_cnt = len(media_items) if mkind == "slideshow" else 0
 
         rich = render_intel_rich_html(
             data,
@@ -197,6 +218,7 @@ class BotRouter:
             media_kind=mkind,
             pfp_idx=actual_idx,
             pfp_total=total,
+            slide_count=slide_cnt,
         )
         rich_no_media = (
             render_intel_rich_html(data, res.get("history"), res.get("new_changes"), self.bot_username)
@@ -223,10 +245,7 @@ class BotRouter:
             media_items=media_items,
             html_no_media=rich_no_media,
         )
-        target_arg = (data.get("username") or "").lstrip("@") or eid
-        if media_items and total > 1 and target_arg and self.mtproto.enabled:
-            self._bg(self.mtproto.prefetch_neighbors(target_arg, actual_idx, total))
-        elif not media_items and pfp_count > 0 and self.mtproto.enabled and not ephemeral_params:
+        if not media_items and pfp_count > 0 and self.mtproto.enabled and not ephemeral_params:
             sent_mid = (sent.get("result") or {}).get("message_id")
             if sent_mid:
                 self._bg(self._upgrade_card_with_pfp(chat_id, sent_mid, res, is_group, pfp_idx, bool(watched)))
@@ -1196,27 +1215,25 @@ class BotRouter:
         if action == "pfps" and len(parts) == 3:
             target_id, req_idx_s = parts[1], parts[2]
             req_idx = int(req_idx_s) if req_idx_s.lstrip("-").isdigit() else 0
-            await _ack("🖼️ Flipping PFP...")
+            await _ack("🖼️ Loading Gallery...")
             res = await self.intel.lookup(target_id, actor_id=uid)
             if not res.get("ok"):
                 return
             d = res["intel"]
-            media_items, mkind, actual_idx, total = await self._resolve_single_pfp(d, req_idx, timeout_sec=8.5)
+            media_items, mkind, actual_idx, total = await self._resolve_card_media(d, req_idx, timeout_sec=8.5)
             if not media_items:
                 return
             is_w = await self.db.is_watched(entity_id=d.get("entity_id"))
+            slide_cnt = len(media_items) if mkind == "slideshow" else 0
             rich = render_intel_rich_html(
                 d, res.get("history"), res.get("new_changes"), self.bot_username,
-                media_kind=mkind, pfp_idx=actual_idx, pfp_total=total,
+                media_kind=mkind, pfp_idx=actual_idx, pfp_total=total, slide_count=slide_cnt,
             )
             mk = build_intel_inline_markup(
                 d, public_url="" if is_group else self.settings.public_url,
                 include_actions=True, pfp_idx=actual_idx, pfp_total=total, is_watched=is_w,
             )
             await self.bot_api.edit_rich_message(chat_id, msg.get("message_id"), rich, reply_markup=mk, media_items=media_items)
-            target_arg = (d.get("username") or "").lstrip("@") or d.get("entity_id")
-            if total > 1 and target_arg and self.mtproto.enabled:
-                self._bg(self.mtproto.prefetch_neighbors(target_arg, actual_idx, total))
             return
 
         if action == "pfpg" and len(parts) == 3:

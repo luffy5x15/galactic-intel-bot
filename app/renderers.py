@@ -214,16 +214,6 @@ def build_intel_inline_markup(
     pfp_count = int(pfp_total or intel.get("pfp_count") or 0)
     rows: list[list[dict[str, Any]]] = []
 
-    if include_actions and eid is not None and pfp_count > 1:
-        cur_i = pfp_idx % pfp_count
-        prev_i = (cur_i - 1) % pfp_count
-        next_i = (cur_i + 1) % pfp_count
-        rows.append([
-            {"text": "◀️ Prev", "callback_data": f"pfps:{eid}:{prev_i}"[:64]},
-            {"text": f"🖼️ PFP {cur_i + 1}/{pfp_count} (Gallery)", "callback_data": f"pfpg:{eid}:{cur_i}"[:64], "style": "primary"},
-            {"text": "Next ▶️", "callback_data": f"pfps:{eid}:{next_i}"[:64]},
-        ])
-
     row1: list[dict[str, Any]] = []
     if username:
         label = "📢 Open Channel" if etype == "channel" else ("👥 Open Chat" if etype in ("group", "supergroup", "forum") else "👤 View Profile")
@@ -316,22 +306,25 @@ def render_intel_rich_html(
     risk = intel.get("risk") or {"score": 60, "label": "Clean", "emoji": "✅"}
     speed_ms = intel.get("latency_ms")
     speed_str = f" · ⚡ <code>{speed_ms} ms</code>" if speed_ms is not None else ""
-    header = f"<h3>🌌 Galactic Intel · {_esc(type_labels.get(etype, 'Entity Intel'))}</h3>"
+    lvl_chip = ""
+    if etype in ("user", "bot") and intel.get("rating_level") is not None:
+        lvl_chip = f" · ⭐ <b>Lvl:</b> <code>{intel['rating_level']}</code>"
+    elif intel.get("boost_level"):
+        lvl_chip = f" · ⚡ <b>Boost:</b> <code>Lvl {intel['boost_level']}</code>"
+
+    header = f"<h3>{_esc(type_labels.get(etype, '🌌 Entity Intel'))} · {_esc(risk['emoji'])} {_esc(risk['label'])}</h3>"
     status_line = (
-        f"<p>{_esc(risk['emoji'])} <b>Trust:</b> <code>{risk['score']}/100</code> ({_esc(risk['label'])})"
-        f" · 🔎 Lookups: <code>{intel.get('lookup_count', 1)}</code>{speed_str}</p>"
+        f"<p>🛡️ <b>Trust:</b> <code>{risk['score']}/100</code>{lvl_chip}"
+        f" · 🔎 <code>{intel.get('lookup_count', 1)}</code>{speed_str}</p>"
     )
     media_block = ""
-    total_disp = int(pfp_total or intel.get("pfp_count") or 0)
-    if media_kind == "photo":
-        hint_flip = " · Tap ◀️ / ▶️ to flip" if total_disp > 1 else ""
-        media_block = f'<figure><img src="tg://photo?id=pfp0"/><figcaption>📸 Profile Media {pfp_idx + 1} / {max(1, total_disp)}{hint_flip}</figcaption></figure>'
-    elif media_kind == "video":
-        hint_flip = " · Tap ◀️ / ▶️ to flip" if total_disp > 1 else ""
-        media_block = f'<figure><video src="tg://video?id=pfp0"></video><figcaption>🎬 Animated PFP {pfp_idx + 1} / {max(1, total_disp)}{hint_flip}</figcaption></figure>'
-    elif media_kind == "slideshow" and slide_count > 0:
+    if media_kind == "slideshow" and slide_count > 0:
         items_html = "".join(f'<img src="tg://photo?id=s{i}"/>' for i in range(slide_count))
-        media_block = f'<tg-slideshow>{items_html}<figcaption>🖼️ Profile Gallery ({slide_count} / {max(slide_count, total_disp)} · Swipe left/right)</figcaption></tg-slideshow>'
+        media_block = f"<tg-slideshow>{items_html}</tg-slideshow>"
+    elif media_kind == "photo":
+        media_block = '<figure><img src="tg://photo?id=pfp0"/></figure>'
+    elif media_kind == "video":
+        media_block = '<figure><video src="tg://video?id=pfp0"></video></figure>'
     header = f"{header}{status_line}{media_block}"
     status_line = ""
 
@@ -345,91 +338,160 @@ def render_intel_rich_html(
         ])
         return f"{header}{status_line}<table bordered striped compact><tr><th>Field</th><th>Value</th></tr>{t_rows}</table><footer>🌌 @{_esc(bot_username)} · Contact Lookup</footer>"
 
-    # Identity table
+    # Section 1: Identity & Status
     eid = intel.get("entity_id")
     usernames = intel.get("all_usernames") or ([] if not intel.get("username") else [intel["username"]])
     un_str = ", ".join(f"@{_esc(u)}" for u in usernames) if usernames else "<i>None</i>"
     badges_str = " · ".join(_esc(b) for b in (intel.get("badges") or ["Standard"]))
     pfp_count = int(intel.get("pfp_count") or 0)
-    pfp_str = f"🖼️ {pfp_count} available{' (Video)' if intel.get('has_video_pfp') else ''}" if pfp_count else "⬜ None"
+    pfp_str = f"<code>{pfp_count}</code> available{' (Video)' if intel.get('has_video_pfp') else ''}" if pfp_count else "<i>None</i>"
 
     id_rows = [
         _tr("🪪 Entity ID", f"<code>{_esc(eid)}</code>"),
-        _tr("👤 Name / Title", _esc(intel.get("full_name") or intel.get("title"))),
+        _tr("👤 Name / Title", f"<b>{_esc(intel.get('full_name') or intel.get('title'))}</b>"),
         _tr("🔗 Username(s)", un_str),
-        _tr("✨ Type & Badges", badges_str),
+        _tr("✨ Status Badges", badges_str),
         _tr("🖼️ Profile Media", pfp_str),
     ]
+    if intel.get("emoji_status"):
+        est = _esc(intel["emoji_status"])
+        if intel.get("emoji_status_url"):
+            est = f'<a href="{_esc(intel["emoji_status_url"])}">{est}</a>'
+        id_rows.append(_tr("🎭 Emoji Status", est))
+    if intel.get("active_stories") or intel.get("has_stories"):
+        st_cnt = int(intel.get("active_stories") or 0)
+        id_rows.append(_tr("📖 Stories", f"<code>{st_cnt} active</code>" if st_cnt else "Available"))
+    if etype in ("user", "bot"):
+        id_rows.append(_tr("👀 Last Seen", _esc(intel.get("last_seen") or "Unknown")))
     if intel.get("members_count"):
         online = intel.get("online_count")
-        mem_txt = f"<code>{intel['members_count']:,}</code>" + (f" (🟢 {online:,} online)" if online else "")
+        mem_txt = f"<code>{intel['members_count']:,}</code>" + (f" (🟢 {online:,})" if online else "")
         id_rows.append(_tr("👥 Members", mem_txt))
     if intel.get("admins_count"):
-        id_rows.append(_tr("👑 Visible Admins", f"<code>{intel['admins_count']}</code>"))
+        id_rows.append(_tr("👑 Admins", f"<code>{intel['admins_count']}</code>"))
+    if intel.get("banned_count"):
+        id_rows.append(_tr("🚫 Banned", f"<code>{intel['banned_count']:,}</code>"))
+    if intel.get("kicked_count"):
+        id_rows.append(_tr("🥾 Kicked", f"<code>{intel['kicked_count']:,}</code>"))
 
-    # Telemetry table
+    # Section 2: Datacenter & Timeline
     net_rows = [
         _tr("🌍 Datacenter", _esc(intel.get("datacenter") or "Unknown")),
         _tr("🗺️ Region", _esc(intel.get("region") or "Unknown")),
         _tr("🗓️ Created", _esc(intel.get("created_str") or "Unknown")),
         _tr("⏳ Account Age", _esc(intel.get("age_str") or "Unknown")),
-        _tr("🔎 Data Source", f"<i>{_esc(intel.get('source', 'Hybrid'))}</i>"),
+        _tr("🔎 Telemetry Src", f"<i>{_esc(intel.get('source', 'Hybrid'))}</i>"),
     ]
+
+    # Section 3: Level, Economy & Appearance / Channel Governance
+    prof_rows: list[str] = []
+    pref_rows: list[str] = []
+
     if etype in ("user", "bot"):
-        net_rows.append(_tr("👀 Last Seen", _esc(intel.get("last_seen") or "Unknown")))
-        if intel.get("lang_code"):
-            net_rows.append(_tr("🌐 Language", f"<code>{_esc(intel['lang_code'].upper())}</code>"))
-        phone_txt = "<i>🔒 Hidden by Privacy</i>" if intel.get("phone_hidden_by_admin") else (
-            f"<code>{_esc(intel['phone_number'])}</code>" if intel.get("phone_number") else "<i>Hidden / Private</i>"
-        )
-        net_rows.append(_tr("📱 Phone", phone_txt))
-        if intel.get("accent_color"):
-            net_rows.append(_tr("🎨 Accent Color", _esc(intel["accent_color"])))
-        if intel.get("birthday"):
-            net_rows.append(_tr("🎂 Birthday", f"<code>{_esc(intel['birthday'])}</code>"))
+        if intel.get("rating_level") is not None:
+            rl = intel["rating_level"]
+            rs = int(intel.get("rating_stars") or 0)
+            rnext = intel.get("rating_next_stars")
+            rtxt = f"<code>Lvl {rl}</code> · {rs:,} ★"
+            if rnext:
+                rtxt += f" <i>(Next: {int(rnext):,})</i>"
+            if intel.get("rating_pending_level") is not None:
+                rtxt += f" · Pending Lvl {intel['rating_pending_level']}"
+            prof_rows.append(_tr("⭐ Stars Level", rtxt))
+        gifts_cnt = int(intel.get("stargifts_count") or 0)
+        g_pol = intel.get("gifts_policy")
+        if gifts_cnt or g_pol:
+            g_str = f"<code>{gifts_cnt}</code>" + (f" ({_esc(g_pol)})" if g_pol else "")
+            if intel.get("display_gifts_button"):
+                g_str += " · Button On"
+            prof_rows.append(_tr("🎁 Star Gifts", g_str))
+        if intel.get("saved_music"):
+            prof_rows.append(_tr("🎵 Profile Music", _esc(intel["saved_music"])))
         if intel.get("personal_channel"):
             pch = intel["personal_channel"]
             pch_lbl = _esc(pch.get("title", "Channel"))
             if pch.get("username"):
                 pch_lbl = f'<a href="https://t.me/{_esc(pch["username"])}">{pch_lbl}</a>'
-            net_rows.append(_tr("📢 Personal Channel", pch_lbl))
-        if intel.get("stargifts_count"):
-            net_rows.append(_tr("🎁 Star Gifts", f"<code>{intel['stargifts_count']}</code>"))
+            prof_rows.append(_tr("📢 Personal Ch.", pch_lbl))
         if intel.get("common_chats_count") is not None:
-            net_rows.append(_tr("🤝 Common Chats", f"<code>{intel['common_chats_count']}</code>"))
+            prof_rows.append(_tr("🤝 Common Chats", f"<code>{intel['common_chats_count']}</code>"))
         if intel.get("send_paid_stars"):
-            net_rows.append(_tr("⭐ Paid Message", f"<code>{intel['send_paid_stars']} Stars</code>"))
+            prof_rows.append(_tr("💎 Paid Msg Fee", f"<code>{intel['send_paid_stars']} ★</code>"))
         if intel.get("voice_calls") or intel.get("video_calls"):
             c_txt = "Voice" + (" + Video" if intel.get("video_calls") else "") + (" (Private)" if intel.get("calls_private") else "")
-            net_rows.append(_tr("📞 Calls", _esc(c_txt)))
+            prof_rows.append(_tr("📞 Calls", _esc(c_txt)))
         if etype == "bot" and intel.get("bot_active_users"):
-            net_rows.append(_tr("📈 Monthly Users", f"<code>{int(intel['bot_active_users']):,}</code>"))
-        if etype == "bot" and intel.get("bot_features"):
-            net_rows.append(_tr("⚙️ Bot Capabilities", _esc(" · ".join(intel["bot_features"]))))
+            prof_rows.append(_tr("📈 Monthly Users", f"<code>{int(intel['bot_active_users']):,}</code>"))
+
+        phone_txt = "<i>🔒 Hidden by Privacy</i>" if intel.get("phone_hidden_by_admin") else (
+            f"<code>{_esc(intel['phone_number'])}</code>" if intel.get("phone_number") else "<i>Hidden / Private</i>"
+        )
+        pref_rows.append(_tr("📱 Phone", phone_txt))
+        if intel.get("lang_code"):
+            pref_rows.append(_tr("🌐 Language", f"<code>{_esc(intel['lang_code'].upper())}</code>"))
+        if intel.get("birthday"):
+            pref_rows.append(_tr("🎂 Birthday", f"<code>{_esc(intel['birthday'])}</code>"))
+        if intel.get("accent_color"):
+            pref_rows.append(_tr("🎨 Name Color", _esc(intel["accent_color"])))
+        if intel.get("profile_color"):
+            pref_rows.append(_tr("🖼️ Profile Color", _esc(intel["profile_color"])))
+        if intel.get("main_tab"):
+            pref_rows.append(_tr("🗂️ Profile Tab", _esc(intel["main_tab"])))
+        if intel.get("ttl_period"):
+            pref_rows.append(_tr("⏱️ Auto-Delete", f"<code>{_esc(intel['ttl_period'])}</code>"))
+        if intel.get("business_summary"):
+            pref_rows.append(_tr("🏢 Business", _esc(intel["business_summary"])))
         if intel.get("bot_verif_desc"):
-            net_rows.append(_tr("🏛️ Verified By", _esc(intel["bot_verif_desc"])))
+            pref_rows.append(_tr("🏛️ Verified By", _esc(intel["bot_verif_desc"])))
+        if etype == "bot" and intel.get("bot_features"):
+            pref_rows.append(_tr("⚙️ Bot Features", _esc(" · ".join(intel["bot_features"]))))
         if intel.get("privacy_flags"):
-            net_rows.append(_tr("🔒 Privacy Flags", _esc(", ".join(intel["privacy_flags"]))))
+            pref_rows.append(_tr("🔒 Privacy Flags", _esc(" · ".join(intel["privacy_flags"]))))
     else:
+        bl = int(intel.get("boost_level") or 0)
+        ba = int(intel.get("boosts_applied") or 0)
+        bu = int(intel.get("boosts_unrestrict") or 0)
+        if bl or ba:
+            b_txt = f"<code>Lvl {bl}</code> ({ba} boosts" + (f", unrestrict: {bu}" if bu else "") + ")"
+            prof_rows.append(_tr("⚡ Boost Status", b_txt))
         if intel.get("linked_chat_id"):
-            net_rows.append(_tr("🔗 Linked Chat", f"<code>{intel['linked_chat_id']}</code>"))
+            prof_rows.append(_tr("🔗 Linked Chat", f"<code>{intel['linked_chat_id']}</code>"))
+        if intel.get("stargifts_count"):
+            prof_rows.append(_tr("🎁 Star Gifts", f"<code>{intel['stargifts_count']}</code>"))
+        if intel.get("requests_pending"):
+            prof_rows.append(_tr("📬 Join Requests", f"<code>{intel['requests_pending']}</code>"))
+        if intel.get("send_paid_stars"):
+            prof_rows.append(_tr("💎 Paid Msg Fee", f"<code>{intel['send_paid_stars']} ★</code>"))
         if intel.get("stickerset"):
             ss = _esc(intel["stickerset"])
-            net_rows.append(_tr("🎭 Sticker Set", f'<a href="https://t.me/addstickers/{ss}">{ss}</a>'))
+            prof_rows.append(_tr("🎭 Sticker Set", f'<a href="https://t.me/addstickers/{ss}">{ss}</a>'))
         if intel.get("emojiset"):
             es = _esc(intel["emojiset"])
-            net_rows.append(_tr("✨ Emoji Set", f'<a href="https://t.me/addemoji/{es}">{es}</a>'))
-        if intel.get("boosts_applied"):
-            net_rows.append(_tr("⚡ Boosts", f"<code>{intel['boosts_applied']}</code>"))
-        if intel.get("stargifts_count"):
-            net_rows.append(_tr("🎁 Star Gifts", f"<code>{intel['stargifts_count']}</code>"))
-        if intel.get("chat_location"):
-            net_rows.append(_tr("📍 Location", _esc(intel["chat_location"])))
-        if intel.get("flags"):
-            net_rows.append(_tr("🚩 Chat Flags", _esc(" · ".join(intel["flags"]))))
+            prof_rows.append(_tr("✨ Emoji Set", f'<a href="https://t.me/addemoji/{es}">{es}</a>'))
 
-    tbl1 = f"<table bordered striped compact><caption>Identity Overview</caption><tr><th>Field</th><th>Value</th></tr>{''.join(id_rows)}</table>"
-    tbl2 = f"<table bordered striped compact><caption>DC, Creation &amp; Telemetry</caption><tr><th>Metric</th><th>Details</th></tr>{''.join(net_rows)}</table>"
+        if intel.get("accent_color"):
+            pref_rows.append(_tr("🎨 Name Color", _esc(intel["accent_color"])))
+        if intel.get("profile_color"):
+            pref_rows.append(_tr("🖼️ Profile Color", _esc(intel["profile_color"])))
+        if intel.get("chat_location"):
+            pref_rows.append(_tr("📍 Location", _esc(intel["chat_location"])))
+        if intel.get("ttl_period"):
+            pref_rows.append(_tr("⏱️ Auto-Delete", f"<code>{_esc(intel['ttl_period'])}</code>"))
+        if intel.get("main_tab"):
+            pref_rows.append(_tr("🗂️ Profile Tab", _esc(intel["main_tab"])))
+        if intel.get("flags"):
+            pref_rows.append(_tr("🚩 Chat Flags", _esc(" · ".join(intel["flags"]))))
+
+    tbl1 = f"<table bordered striped compact><caption>🪪 Identity &amp; Status</caption><tr><th>Field</th><th>Value</th></tr>{''.join(id_rows)}</table>"
+    tbl2 = f"<table bordered striped compact><caption>🌍 Datacenter &amp; Timeline</caption><tr><th>Metric</th><th>Telemetry</th></tr>{''.join(net_rows)}</table>"
+    tbl3 = (
+        f"<table bordered striped compact><caption>⭐ Level, Economy &amp; Activity</caption><tr><th>Signal</th><th>Details</th></tr>{''.join(prof_rows)}</table>"
+        if prof_rows else ""
+    )
+    tbl4 = (
+        f"<table bordered striped compact><caption>🎨 Appearance &amp; Privacy</caption><tr><th>Property</th><th>State</th></tr>{''.join(pref_rows)}</table>"
+        if pref_rows else ""
+    )
 
     extra_blocks = []
     if intel.get("bio"):
@@ -449,7 +511,7 @@ def render_intel_rich_html(
         extra_blocks.append(f"<blockquote expandable><b>🕰️ Recent History ({len(history)} recorded):</b><br>{h_lines}</blockquote>")
 
     footer = f"<footer>🌌 @{_esc(bot_username)} · Galactic Intelligence Engine</footer>"
-    return f"{header}{status_line}{tbl1}{tbl2}{''.join(extra_blocks)}{footer}"
+    return f"{header}{status_line}{tbl1}{tbl2}{tbl3}{tbl4}{''.join(extra_blocks)}{footer}"
 
 
 def render_intel_fallback_html(intel: dict[str, Any], bot_username: str = "GalacticIntel_bot") -> str:
@@ -482,10 +544,16 @@ def render_intel_fallback_html(intel: dict[str, Any], bot_username: str = "Galac
         f"├ 🌍 <b>DC:</b> {_esc(intel.get('datacenter') or 'Unknown')}",
         f"├ 🗓️ <b>Created:</b> {_esc(intel.get('created_str') or 'Unknown')} ({_esc(intel.get('age_str') or '?')})",
     ]
+    if intel.get("rating_level") is not None:
+        lines.append(f"├ ⭐ <b>Level:</b> {intel['rating_level']} ({int(intel.get('rating_stars') or 0):,} ★)")
+    elif intel.get("boost_level"):
+        lines.append(f"├ ⚡ <b>Boost Level:</b> Lvl {intel['boost_level']} ({int(intel.get('boosts_applied') or 0)} boosts)")
     if intel.get("members_count"):
         lines.append(f"├ 👥 <b>Members:</b> {intel['members_count']:,}")
     if intel.get("last_seen"):
         lines.append(f"├ 👀 <b>Last Seen:</b> {_esc(intel['last_seen'])}")
+    if intel.get("saved_music"):
+        lines.append(f"├ 🎵 <b>Music:</b> {_esc(intel['saved_music'])}")
     if intel.get("bot_active_users"):
         lines.append(f"├ 📈 <b>Monthly Users:</b> {int(intel['bot_active_users']):,}")
     if intel.get("stargifts_count"):
